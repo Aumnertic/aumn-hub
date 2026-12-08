@@ -1,0 +1,252 @@
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod inbox;
+pub mod types;
+
+mod connectors;
+mod mcp;
+
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json, Router,
+    body::{Body, Bytes},
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
+    http::{HeaderValue, StatusCode, header},
+    middleware::map_response,
+    response::Response,
+    routing::{any, get, patch, post, put},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use auth::{Auth, LocalSocket, Reader};
+use config::Config;
+use db::Db;
+use error::{Error, Result};
+use types::{
+    ConsumerCursor, ContextQuery, Conversation, ConversationPatch, ConversationsQuery,
+    CursorUpdate, EventContext, EventPage, InboxEvent, InboxQuery,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub auth: Auth,
+    pub allow_tcp_cursor_writes: bool,
+    pub mcp_allowed_origins: Arc<[String]>,
+}
+
+impl AppState {
+    pub fn from_config(config: &Config) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            auth: Auth::from_config(config)?,
+            db: Db::open(&config.db_path)?,
+            allow_tcp_cursor_writes: config.allow_tcp_cursor_writes,
+            mcp_allowed_origins: config.mcp_allowed_origins.clone().into(),
+        })
+    }
+}
+
+pub fn router(state: AppState, unix_socket: bool) -> Router {
+    let mut app = Router::new()
+        .route("/healthz", get(health))
+        .route("/webhooks/{source}", post(connectors::webhook))
+        .route("/v1/inbox", get(inbox))
+        .route("/v1/inbox/{id}", get(detail))
+        .route("/v1/inbox/context", get(context))
+        .route("/v1/conversations", get(conversations))
+        .route(
+            "/v1/conversations/{source}/{cid}",
+            patch(patch_conversation),
+        )
+        .route("/v1/consumers/{id}", get(consumer))
+        .route("/v1/consumers/{id}/ack", post(ack))
+        .route("/v1/consumers/{id}/cursor", put(set_cursor))
+        .route("/mcp", any(mcp::handle))
+        .method_not_allowed_fallback(|| async {
+            Error::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Method not allowed",
+            )
+        })
+        .fallback(|| async { Error::not_found("Route not found") });
+    if unix_socket {
+        app = app.layer(Extension(LocalSocket));
+    }
+    app.layer(map_response(|mut response: Response| async {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }))
+    .with_state(state)
+}
+
+pub(crate) async fn read_body(body: Body, limit: usize) -> Result<Bytes> {
+    axum::body::to_bytes(body, limit).await.map_err(|err| {
+        if std::error::Error::source(&err)
+            .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+        {
+            Error::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("Body exceeds {limit} bytes"),
+            )
+        } else {
+            Error::bad_request("Could not read request body")
+        }
+    })
+}
+
+async fn health(State(app): State<AppState>) -> Result<Json<Value>> {
+    Ok(Json(
+        json!({"ok": true, "service": "aumn-hub", "latest_event_id": app.db.latest_event_id().await?}),
+    ))
+}
+
+type RestQuery<T> = std::result::Result<Query<T>, QueryRejection>;
+type RestPath<T> = std::result::Result<Path<T>, PathRejection>;
+type RestJson<T> = std::result::Result<Json<T>, JsonRejection>;
+
+fn query<T>(input: RestQuery<T>) -> Result<T> {
+    input
+        .map(|Query(value)| value)
+        .map_err(|err| Error::bad_request(err.body_text()))
+}
+
+fn path<T>(input: RestPath<T>) -> Result<T> {
+    input
+        .map(|Path(value)| value)
+        .map_err(|err| Error::bad_request(err.body_text()))
+}
+
+fn json_body<T>(input: RestJson<T>) -> Result<T> {
+    input.map(|Json(value)| value).map_err(|err| {
+        let code = match err.status() {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+            StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+            StatusCode::UNPROCESSABLE_ENTITY => "invalid_payload",
+            _ => "bad_request",
+        };
+        Error::new(err.status(), code, err.body_text())
+    })
+}
+
+async fn inbox(
+    _: Reader,
+    State(app): State<AppState>,
+    input: RestQuery<InboxQuery>,
+) -> Result<Json<EventPage>> {
+    Ok(Json(app.db.inbox(query(input)?).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetailQuery {
+    include_raw: Option<String>,
+}
+
+async fn detail(
+    _: Reader,
+    State(app): State<AppState>,
+    id: RestPath<i64>,
+    input: RestQuery<DetailQuery>,
+) -> Result<Json<InboxEvent>> {
+    let include_raw = match query(input)?.include_raw.as_deref() {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        _ => {
+            return Err(Error::bad_request(
+                "include_raw must be 0, 1, false or true",
+            ));
+        }
+    };
+    Ok(Json(app.db.event(path(id)?, include_raw).await?))
+}
+
+async fn context(
+    _: Reader,
+    State(app): State<AppState>,
+    input: RestQuery<ContextQuery>,
+) -> Result<Json<EventContext>> {
+    Ok(Json(app.db.context(query(input)?).await?))
+}
+
+#[derive(Serialize)]
+struct ConversationList {
+    conversations: Vec<Conversation>,
+}
+
+async fn conversations(
+    _: Reader,
+    State(app): State<AppState>,
+    input: RestQuery<ConversationsQuery>,
+) -> Result<Json<ConversationList>> {
+    Ok(Json(ConversationList {
+        conversations: app.db.conversations(query(input)?).await?,
+    }))
+}
+
+async fn patch_conversation(
+    _: Reader,
+    State(app): State<AppState>,
+    keys: RestPath<(String, String)>,
+    input: RestJson<ConversationPatch>,
+) -> Result<Json<Conversation>> {
+    let (source, cid) = path(keys)?;
+    Ok(Json(
+        app.db
+            .patch_conversation(source, cid, json_body(input)?)
+            .await?,
+    ))
+}
+
+async fn consumer(
+    _: Reader,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+) -> Result<Json<ConsumerCursor>> {
+    Ok(Json(app.db.consumer(path(id)?).await?))
+}
+
+async fn ack(
+    reader: Reader,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+    input: RestJson<CursorUpdate>,
+) -> Result<Json<ConsumerCursor>> {
+    update_cursor(reader, app, id, input, true).await
+}
+
+async fn set_cursor(
+    reader: Reader,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+    input: RestJson<CursorUpdate>,
+) -> Result<Json<ConsumerCursor>> {
+    update_cursor(reader, app, id, input, false).await
+}
+
+async fn update_cursor(
+    reader: Reader,
+    app: AppState,
+    id: RestPath<String>,
+    input: RestJson<CursorUpdate>,
+    is_ack: bool,
+) -> Result<Json<ConsumerCursor>> {
+    if !reader.local && !app.allow_tcp_cursor_writes {
+        return Err(Error::forbidden());
+    }
+    Ok(Json(
+        app.db
+            .update_cursor(path(id)?, json_body(input)?, is_ack)
+            .await?,
+    ))
+}

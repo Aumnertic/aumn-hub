@@ -1,0 +1,30 @@
+listen = "127.0.0.1:18080"
+uds_path = "/run/aumn-hub/hubd.sock"
+db_path = "/var/lib/aumn-hub/hub.db"
+
+# Use only on an isolated development listener. Production cursor writes use the UDS.
+allow_tcp_cursor_writes = false
+mcp_allowed_origins = []
+
+[[tokens]]
+scope = "webhook:dingtalk"
+env = "WEBHOOK_SECRET"
+
+[[tokens]]
+scope = "reader"
+env = "HUB_READER_TOKEN"
+
+# [[tokens]]
+# scope = "webhook:custom"
+# env = "HUB_CUSTOM_TOKEN"
+
+# [[tokens]]
+# scope = "webhook:email"
+# env = "HUB_EMAIL_TOKEN"
+
+# [slack]
+# signing_secret_env = "HUB_SLACK_SIGNING_SECRET"
+
+# [feishu]
+# verification_token_env = "HUB_FEISHU_VERIFICATION_TOKEN"
+# encrypt_key_env = "HUB_FEISHU_ENCRYPT_KEY"

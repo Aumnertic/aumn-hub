@@ -1,0 +1,20 @@
+[Unit]
+Description=Snapshot and sync the Aumn Hub SQLite database
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/aumn-hub/hub.db
+
+[Service]
+Type=oneshot
+User=aumn-hub
+Group=aumn-hub
+UMask=0077
+StateDirectory=aumn-hub
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/aumn-hub/backup.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/aumn-hub-backup
+TimeoutStartSec=1h
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

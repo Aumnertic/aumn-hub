@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up Aumn Hub every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00 UTC
+AccuracySec=1min
+Persistent=true
+Unit=aumn-hub-backup.service
+
+[Install]
+WantedBy=timers.target

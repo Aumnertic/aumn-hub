@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "webhook_url": "https://hub.aumnertic.top/webhooks/dingtalk",
+  "method": "POST",
+  "secret_type": "bearer",
+  "secret": "",
+  "headers": {
+    "User-Agent": "momora-dingtalk-forwarder/2.0"
+  },
+  "json_template": "",
+  "ignore_empty_body": false
+}
