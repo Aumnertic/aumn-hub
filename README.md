@@ -109,3 +109,7 @@ python3 tests/local_smoke.py
 ```
 
 本地演练使用临时目录和回环监听，覆盖 Release CLI 启动耗时、Hub 停机期间的持久化重试、重复投递、快照恢复和同步命令。快照测试依赖 `zstd`。生产安装、DNS、备份和割接步骤见 [东京部署手册](deploy/README.md)。
+
+## 许可
+
+本项目采用 [MIT 许可](LICENSE)。
