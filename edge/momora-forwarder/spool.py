@@ -63,15 +63,16 @@ class Spool:
             self._insert(event, delivery_id, now_ms())
         return delivery_id
 
-    def _insert(self, event, delivery_id, enqueued_at_ms):
+    def _insert(self, event, delivery_id, enqueued_at_ms, *, allow_nan=True):
         payload = {**event, "delivery_id": delivery_id}
         title = payload.get("title", "")
         body = payload.get("content", "")
         payload.setdefault("text", f"[{title}] {body}" if title else body)
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=allow_nan)
         self.db.execute(
             """INSERT INTO outbox (delivery_id, payload, enqueued_at_ms)
                VALUES (?, ?, ?) ON CONFLICT(delivery_id) DO NOTHING""",
-            (delivery_id, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), enqueued_at_ms),
+            (delivery_id, encoded, enqueued_at_ms),
         )
 
     def import_legacy(self, path):
@@ -92,25 +93,27 @@ class Spool:
                 ).rowcount
                 if not inserted:
                     continue
-                delivery_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"aumn-hub:legacy:{digest}"))
+                fallback_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"aumn-hub:legacy:{digest}"))
                 captured = now_ms()
                 try:
                     event = json.loads(line)
                     if not isinstance(event, dict):
                         raise ValueError("Expected a JSON object")
-                except (UnicodeError, ValueError):
+                    original_id = event.get("delivery_id")
+                    delivery_id = original_id if isinstance(original_id, str) and original_id else fallback_id
+                    self._insert(event, delivery_id, captured, allow_nan=False)
+                except (ValueError, RecursionError):
+                    # Even parsed JSON can fail during serialization or UTF-8
+                    # binding (e.g. an unpaired surrogate in the supplied ID).
+                    # SQLite errors must still roll back the whole import.
                     self.db.execute(
                         """INSERT INTO dead_letter
                            (delivery_id, payload, enqueued_at_ms, failed_at_ms, status, reason)
                            VALUES (?, ?, ?, ?, 400, 'invalid_legacy_record')""",
-                        (delivery_id, line, captured, captured),
+                        (fallback_id, line, captured, captured),
                     )
                     invalid += 1
                 else:
-                    original_id = event.get("delivery_id")
-                    if isinstance(original_id, str) and original_id:
-                        delivery_id = original_id
-                    self._insert(event, delivery_id, captured)
                     pending += 1
         return pending, invalid
 
