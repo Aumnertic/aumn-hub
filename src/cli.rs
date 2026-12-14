@@ -33,6 +33,11 @@ pub enum Command {
     },
     /// List the newest messages in descending ID order.
     List {
+        #[command(flatten)]
+        selection: Selection,
+        /// Show older messages only. Use the last (oldest) ID from the previous page.
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        before_id: Option<i64>,
         /// Maximum number of messages to display (1–200).
         #[arg(long, default_value_t = 20)]
         limit: u32,
@@ -86,16 +91,38 @@ pub struct Filters {
     after_id: Option<i64>,
     #[arg(long)]
     to_id: Option<i64>,
-    #[arg(long)]
-    source: Option<String>,
-    #[arg(long, visible_alias = "conversation-id")]
-    cid: Option<String>,
-    #[arg(long)]
-    policy: Option<String>,
-    #[arg(long)]
-    exclude_policy: Option<String>,
+    #[command(flatten)]
+    selection: Selection,
     #[arg(long)]
     limit: Option<u32>,
+}
+
+#[derive(Args)]
+pub struct Selection {
+    /// Only messages from this source.
+    #[arg(long)]
+    source: Option<String>,
+    /// Only messages from this conversation.
+    #[arg(long, visible_alias = "conversation-id")]
+    cid: Option<String>,
+    /// Only conversations with this policy.
+    #[arg(long)]
+    policy: Option<String>,
+    /// Skip conversations with this policy.
+    #[arg(long)]
+    exclude_policy: Option<String>,
+}
+
+impl From<Selection> for InboxQuery {
+    fn from(selection: Selection) -> Self {
+        Self {
+            source: selection.source,
+            conversation_id: selection.cid,
+            policy: selection.policy,
+            exclude_policy: selection.exclude_policy,
+            ..Self::default()
+        }
+    }
 }
 
 impl From<Filters> for InboxQuery {
@@ -104,12 +131,8 @@ impl From<Filters> for InboxQuery {
             consumer: filters.consumer,
             after_id: filters.after_id,
             to_id: filters.to_id,
-            source: filters.source,
-            conversation_id: filters.cid,
-            policy: filters.policy,
-            exclude_policy: filters.exclude_policy,
             limit: filters.limit,
-            q: None,
+            ..filters.selection.into()
         }
     }
 }
@@ -119,10 +142,17 @@ impl Cli {
         let client = LocalClient::new(self.socket, self.url)?;
         let (request, json) = match self.command {
             Command::Serve { .. } => unreachable!("serve uses the server runtime"),
-            Command::List { limit, json } => {
+            Command::List {
+                selection,
+                before_id,
+                limit,
+                json,
+            } => {
                 let query = InboxQuery {
+                    // The API's upper bound is inclusive; --before-id is exclusive.
+                    to_id: before_id.map(|id| id - 1),
                     limit: Some(limit),
-                    ..InboxQuery::default()
+                    ..selection.into()
                 };
                 (
                     client.request(Method::GET, &["v1", "inbox"]).query(&query),
