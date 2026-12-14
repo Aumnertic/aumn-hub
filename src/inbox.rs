@@ -9,9 +9,9 @@ use crate::{
     db::Db,
     error::{Error, Result},
     types::{
-        CHAT_TYPES, ConsumerCursor, ContextQuery, Conversation, ConversationPatch,
+        CHAT_TYPES, ConsumerBacklog, ConsumerCursor, ContextQuery, Conversation, ConversationPatch,
         ConversationsQuery, CursorUpdate, EventContext, EventPage, InboxEvent, InboxQuery,
-        MAX_LIMIT, NewEvent, POLICIES, SOURCES, WriteReceipt,
+        MAX_LIMIT, NewEvent, POLICIES, SOURCES, SourceBacklog, WriteReceipt,
     },
 };
 
@@ -293,6 +293,56 @@ impl Db {
     pub async fn consumer(&self, consumer: String) -> Result<ConsumerCursor> {
         validate_key("consumer", &consumer)?;
         self.run(move |conn, _| Ok(cursor(conn, consumer)?)).await
+    }
+
+    pub async fn backlog(&self, consumer_id: String) -> Result<ConsumerBacklog> {
+        validate_key("consumer", &consumer_id)?;
+        self.run(move |conn, _| {
+            // Read the cursor, high-water mark and counts from one WAL snapshot.
+            let tx = conn.transaction()?;
+            let last_event_id: i64 = tx
+                .query_row(
+                    "SELECT last_event_id FROM consumer_cursors WHERE consumer_id = ?",
+                    [&consumer_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let latest_event_id = latest(&tx)?;
+            // IDs can have gaps. Pair each minimum ID with its own timestamp:
+            // received_at_ms need not increase with insertion order.
+            let by_source = tx
+                .prepare_cached(
+                    "WITH pending AS (
+                         SELECT source, COUNT(*) AS unread_count, MIN(id) AS oldest_id
+                         FROM inbox_events WHERE id > ? GROUP BY source
+                     )
+                     SELECT p.source, p.unread_count, p.oldest_id, i.received_at_ms
+                     FROM pending p JOIN inbox_events i ON i.id = p.oldest_id
+                     ORDER BY p.source",
+                )?
+                .query_map([last_event_id], |row| {
+                    Ok(SourceBacklog {
+                        source: row.get(0)?,
+                        unread_count: row.get(1)?,
+                        oldest_event_id: row.get(2)?,
+                        oldest_received_at_ms: row.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            tx.commit()?;
+            let oldest = by_source.iter().min_by_key(|item| item.oldest_event_id);
+            Ok(ConsumerBacklog {
+                consumer_id,
+                last_event_id,
+                latest_event_id,
+                unread_count: by_source.iter().map(|item| item.unread_count).sum(),
+                oldest_event_id: oldest.map(|item| item.oldest_event_id),
+                oldest_received_at_ms: oldest.map(|item| item.oldest_received_at_ms),
+                by_source,
+            })
+        })
+        .await
     }
 
     pub async fn update_cursor(
