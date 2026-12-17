@@ -31,6 +31,7 @@ LOG = logging.getLogger("momora-forwarder")
 IDLE_PROBE_SECONDS = 30
 MAX_RESPONSE_BYTES = 64 * 1024
 NOTIFICATIONS = "org.freedesktop.Notifications"
+DINGTALK_PATH = "/webhooks/dingtalk"
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,16 @@ def target(path):
     return Target(url, headers)
 
 
+def valid_receipt(body):
+    try:
+        receipt = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(receipt, dict) and receipt.get("ok") is True
+            and type(receipt.get("id")) is int and 0 < receipt["id"] < 2**63
+            and type(receipt.get("duplicate")) is bool)
+
+
 class Transport:
     def __init__(self):
         self.connection = None
@@ -95,7 +106,7 @@ class Transport:
 
     def warm(self, destination):
         url = urllib.parse.urlsplit(destination.url)
-        if url.path != "/webhooks/dingtalk":
+        if url.path != DINGTALK_PATH:
             return
         if (self.origin == self.address(url) and self.connection.sock is not None
                 and time.monotonic() - self.last_used < IDLE_PROBE_SECONDS):
@@ -134,13 +145,22 @@ class Transport:
                 return None
             with response:
                 status = response.status
+                require_receipt = method == "POST" and url.path == DINGTALK_PATH and status == 200
                 try:
-                    response.read(MAX_RESPONSE_BYTES)
+                    data = response.read(MAX_RESPONSE_BYTES + 1)
                 except (OSError, http.client.HTTPException):
                     self.close()
+                    if require_receipt:
+                        return None
                 else:
                     if response.will_close or not response.isclosed():
                         self.close()
+                    # Bounded HTTPResponse.read can return a short body without
+                    # raising IncompleteRead. Don't dequeue an uncertain delivery.
+                    if require_receipt and (response.length or len(data) > MAX_RESPONSE_BYTES
+                                            or not valid_receipt(data)):
+                        LOG.warning("Invalid or incomplete Hub receipt. Delivery remains queued.")
+                        return None
                 self.last_used = time.monotonic()
                 return status
         return None

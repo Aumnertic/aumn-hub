@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-from notify_forwarder import Sender, notification_daemon, post, target
+from notify_forwarder import MAX_RESPONSE_BYTES, Sender, notification_daemon, post, target
 from spool import Spool
 
 
@@ -153,16 +153,74 @@ class ForwarderTests(unittest.TestCase):
                 worker.join()
         self.assertEqual(requests, [("/redirect", "Bearer fixture-key", {"content":"消息"})])
 
+    def test_hub_receipt_required_before_advancing_fifo(self):
+        requests = []
+        duplicate = b'{"ok":true,"id":1,"duplicate":true}'
+        invalid = [
+            (b"", 0),
+            (b"<html>upstream unavailable</html>", 0),
+            (b'{"ok":false,"id":1,"duplicate":false}', 0),
+            (b'{"ok":true,"id":true,"duplicate":false}', 0),
+            (b'{"ok":true,"id":1}', 0),
+            (duplicate, 1),  # valid JSON, but EOF before the declared length
+            (duplicate.ljust(MAX_RESPONSE_BYTES + 1), 0),
+        ]
+        replies = iter([*invalid, (duplicate, 0), (b'{"ok":true,"id":2,"duplicate":false}', 0), (b"", 0)])
+
+        class Receiver(BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(data["delivery_id"])
+                body, missing = next(replies)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body) + missing))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                self.write_config(base + "/webhooks/dingtalk")
+                now = 10_000
+                with Spool(self.database) as queue, closing(Sender(queue, self.settings, clock=lambda: now)) as sender:
+                    first = queue.enqueue({"content": "first"})
+                    second = queue.enqueue({"content": "second"})
+                    for failures in range(1, len(invalid) + 1):
+                        self.assertGreater(sender.step(), 0)
+                        row = queue.next()
+                        self.assertEqual((row["delivery_id"], row["failures"]), (first, failures))
+                        now = row["retry_at_ms"]
+
+                with Spool(self.database) as queue, closing(Sender(queue, self.settings, clock=lambda: now)) as sender:
+                    self.assertEqual(sender.step(), 0)
+                    self.assertEqual(queue.next()["delivery_id"], second)
+                    self.assertEqual(sender.step(), 0)
+                    self.assertIsNone(queue.next())
+                    self.write_config(base + "/legacy")
+                    third = queue.enqueue({"content": "legacy"})
+                    self.assertEqual(sender.step(), 0)
+                    self.assertIsNone(queue.next())
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(requests, [first] * (len(invalid) + 1) + [second, third])
+
     def test_idle_probe_reuses_connection_and_recovers_after_peer_close(self):
         requests = []
 
         class Receiver(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def reply(self):
+            def reply(self, body=b""):
                 self.send_response(200)
-                self.send_header("Content-Length", "0")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                self.wfile.write(body)
 
             def do_GET(self):
                 requests.append((self.client_address[1], self.path, self.headers.get("Authorization"), None))
@@ -171,7 +229,7 @@ class ForwarderTests(unittest.TestCase):
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.client_address[1], self.path, self.headers.get("Authorization"), data))
-                self.reply()
+                self.reply(b'{"ok":true,"id":1,"duplicate":false}')
                 if data["content"] == "close the socket":
                     self.close_connection = True
 
