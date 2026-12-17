@@ -30,8 +30,8 @@ use config::Config;
 use db::Db;
 use error::{Error, Result};
 use types::{
-    ConsumerCursor, ContextQuery, Conversation, ConversationPatch, ConversationsQuery,
-    CursorUpdate, EventContext, EventPage, InboxEvent, InboxQuery,
+    ConsumerBacklog, ConsumerCursor, ContextQuery, Conversation, ConversationPatch,
+    ConversationsQuery, CursorUpdate, EventContext, EventPage, InboxEvent, InboxQuery,
 };
 
 #[derive(Clone)]
@@ -66,6 +66,7 @@ pub fn router(state: AppState, unix_socket: bool) -> Router {
             patch(patch_conversation),
         )
         .route("/v1/consumers/{id}", get(consumer))
+        .route("/v1/consumers/{id}/backlog", get(backlog))
         .route("/v1/consumers/{id}/ack", post(ack))
         .route("/v1/consumers/{id}/cursor", put(set_cursor))
         .route("/mcp", any(mcp::handle))
@@ -214,6 +215,20 @@ async fn consumer(
     id: RestPath<String>,
 ) -> Result<Json<ConsumerCursor>> {
     Ok(Json(app.db.consumer(path(id)?).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BacklogQuery {}
+
+async fn backlog(
+    _: Reader,
+    State(app): State<AppState>,
+    id: RestPath<String>,
+    input: RestQuery<BacklogQuery>,
+) -> Result<Json<ConsumerBacklog>> {
+    query(input)?;
+    Ok(Json(app.db.backlog(path(id)?).await?))
 }
 
 async fn ack(

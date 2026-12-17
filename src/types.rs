@@ -143,6 +143,25 @@ pub struct ConsumerCursor {
     pub meta_json: Metadata,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ConsumerBacklog {
+    pub consumer_id: String,
+    pub last_event_id: i64,
+    pub latest_event_id: i64,
+    pub unread_count: i64,
+    pub oldest_event_id: Option<i64>,
+    pub oldest_received_at_ms: Option<i64>,
+    pub by_source: Vec<SourceBacklog>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceBacklog {
+    pub source: String,
+    pub unread_count: i64,
+    pub oldest_event_id: i64,
+    pub oldest_received_at_ms: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CursorUpdate {

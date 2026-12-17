@@ -577,3 +577,95 @@ async fn mcp_tools_are_stateless_and_read_only() {
         StatusCode::ACCEPTED
     );
 }
+
+#[tokio::test]
+async fn consumer_backlog_counts_unread_rows_without_checkpointing() {
+    let Fixture {
+        _directory: directory,
+        tcp,
+        uds,
+    } = Fixture::new();
+    let reader = Some("reader-fixture");
+    let consumer = "/v1/consumers/hook%2Fdaily";
+    let path = format!("{consumer}/backlog");
+    assert_eq!(get(&tcp, &path, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get(&tcp, &path, Some("custom-fixture")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(&uds, "/v1/consumers/%20/backlog", None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(&uds, &format!("{path}?source=email"), None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let empty = json!({
+        "consumer_id":"hook/daily", "last_event_id":0, "latest_event_id":0,
+        "unread_count":0, "oldest_event_id":null, "oldest_received_at_ms":null, "by_source":[],
+    });
+    assert_eq!(
+        get(&tcp, &path, reader).await,
+        (StatusCode::OK, empty.clone())
+    );
+
+    // Sparse IDs and out-of-order receive times distinguish counts and oldest
+    // events from arithmetic on high-water marks or MIN(received_at_ms).
+    let db = rusqlite::Connection::open(directory.path().join("hub.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO inbox_events (id, source, body, received_at_ms, raw_json) VALUES
+            (2, 'email', 'first', 300, '{}'),
+            (5, 'custom', 'second', 200, '{}'),
+            (7, 'email', 'third', 100, '{}');",
+    )
+    .unwrap();
+    let full = json!({
+        "consumer_id":"hook/daily", "last_event_id":0, "latest_event_id":7,
+        "unread_count":3, "oldest_event_id":2, "oldest_received_at_ms":300,
+        "by_source":[
+            {"source":"custom", "unread_count":1, "oldest_event_id":5, "oldest_received_at_ms":200},
+            {"source":"email", "unread_count":2, "oldest_event_id":2, "oldest_received_at_ms":300},
+        ],
+    });
+    assert_eq!(get(&uds, &path, None).await.1, full);
+    let records: i64 = db
+        .query_row("SELECT COUNT(*) FROM consumer_cursors", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(records, 0);
+
+    let ack = format!("{consumer}/ack");
+    let (_, saved) = write(
+        &uds,
+        "POST",
+        &ack,
+        None,
+        json!({"id":5,"meta":{"scope":"daily"}}),
+    )
+    .await;
+    let pending = get(&tcp, &path, reader).await.1;
+    assert_eq!(pending["last_event_id"], 5);
+    assert_eq!(pending["unread_count"], 1);
+    assert_eq!(pending["oldest_event_id"], 7);
+    assert_eq!(pending["by_source"].as_array().unwrap().len(), 1);
+    assert!(pending.get("meta_json").is_none());
+    assert_eq!(get(&uds, consumer, None).await.1, saved);
+
+    write(&uds, "POST", &ack, None, json!({"id":7})).await;
+    let mut drained = empty;
+    drained["last_event_id"] = json!(7);
+    drained["latest_event_id"] = json!(7);
+    assert_eq!(get(&uds, &path, None).await.1, drained);
+    write(
+        &uds,
+        "PUT",
+        &format!("{consumer}/cursor"),
+        None,
+        json!({"id":0,"rewind":true}),
+    )
+    .await;
+    assert_eq!(get(&uds, &path, None).await.1, full);
+}
