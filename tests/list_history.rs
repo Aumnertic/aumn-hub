@@ -29,6 +29,9 @@ fn page(address: SocketAddr, command: &str, args: &[&str]) -> EventPage {
     let output = Command::new(env!("CARGO_BIN_EXE_aumn-hub"))
         .args([command, "--json", "--url", &format!("http://{address}")])
         .args(args)
+        .env_remove("AUMN_HUB_PROFILE")
+        .env_remove("AUMN_HUB_PROFILES_DIR")
+        .env_remove("AUMN_HUB_CONFIG")
         .env_remove("AUMN_HUB_SOCKET")
         .env("AUMN_HUB_TOKEN", "reader-fixture")
         .output()
@@ -54,6 +57,8 @@ fn list_rejects_nonpositive_page_boundaries() {
     for arg in ["--before-id=0", "--before-id=-1"] {
         let output = Command::new(env!("CARGO_BIN_EXE_aumn-hub"))
             .args(["list", arg])
+            .env_remove("AUMN_HUB_PROFILE")
+            .env_remove("AUMN_HUB_CONFIG")
             .env_remove("AUMN_HUB_SOCKET")
             .env_remove("AUMN_HUB_URL")
             .output()
@@ -70,7 +75,6 @@ async fn list_pages_filtered_history_while_new_events_arrive() {
     let state = AppState {
         db: db.clone(),
         auth: Auth::new([(Scope::Reader, "reader-fixture".into())]).unwrap(),
-        allow_tcp_cursor_writes: false,
         mcp_allowed_origins: vec![].into(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
