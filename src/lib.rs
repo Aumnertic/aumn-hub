@@ -25,7 +25,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use auth::{Auth, LocalSocket, Reader};
+use auth::{Auth, ClientAuth, LocalSocket};
 use config::Config;
 use db::Db;
 use error::{Error, Result};
@@ -38,7 +38,6 @@ use types::{
 pub struct AppState {
     pub db: Db,
     pub auth: Auth,
-    pub allow_tcp_cursor_writes: bool,
     pub mcp_allowed_origins: Arc<[String]>,
 }
 
@@ -47,7 +46,6 @@ impl AppState {
         Ok(Self {
             auth: Auth::from_config(config)?,
             db: Db::open(&config.db_path)?,
-            allow_tcp_cursor_writes: config.allow_tcp_cursor_writes,
             mcp_allowed_origins: config.mcp_allowed_origins.clone().into(),
         })
     }
@@ -141,10 +139,11 @@ fn json_body<T>(input: RestJson<T>) -> Result<T> {
 }
 
 async fn inbox(
-    _: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     input: RestQuery<InboxQuery>,
 ) -> Result<Json<EventPage>> {
+    auth.require_read()?;
     Ok(Json(app.db.inbox(query(input)?).await?))
 }
 
@@ -155,11 +154,12 @@ struct DetailQuery {
 }
 
 async fn detail(
-    _: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     id: RestPath<i64>,
     input: RestQuery<DetailQuery>,
 ) -> Result<Json<InboxEvent>> {
+    auth.require_read()?;
     let include_raw = match query(input)?.include_raw.as_deref() {
         None | Some("0" | "false") => false,
         Some("1" | "true") => true,
@@ -173,10 +173,11 @@ async fn detail(
 }
 
 async fn context(
-    _: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     input: RestQuery<ContextQuery>,
 ) -> Result<Json<EventContext>> {
+    auth.require_read()?;
     Ok(Json(app.db.context(query(input)?).await?))
 }
 
@@ -186,21 +187,23 @@ struct ConversationList {
 }
 
 async fn conversations(
-    _: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     input: RestQuery<ConversationsQuery>,
 ) -> Result<Json<ConversationList>> {
+    auth.require_read()?;
     Ok(Json(ConversationList {
         conversations: app.db.conversations(query(input)?).await?,
     }))
 }
 
 async fn patch_conversation(
-    _: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     keys: RestPath<(String, String)>,
     input: RestJson<ConversationPatch>,
 ) -> Result<Json<Conversation>> {
+    auth.require_conversations_write()?;
     let (source, cid) = path(keys)?;
     Ok(Json(
         app.db
@@ -210,10 +213,11 @@ async fn patch_conversation(
 }
 
 async fn consumer(
-    _: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     id: RestPath<String>,
 ) -> Result<Json<ConsumerCursor>> {
+    auth.require_read()?;
     Ok(Json(app.db.consumer(path(id)?).await?))
 }
 
@@ -222,43 +226,42 @@ async fn consumer(
 struct BacklogQuery {}
 
 async fn backlog(
-    _: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     id: RestPath<String>,
     input: RestQuery<BacklogQuery>,
 ) -> Result<Json<ConsumerBacklog>> {
+    auth.require_read()?;
     query(input)?;
     Ok(Json(app.db.backlog(path(id)?).await?))
 }
 
 async fn ack(
-    reader: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     id: RestPath<String>,
     input: RestJson<CursorUpdate>,
 ) -> Result<Json<ConsumerCursor>> {
-    update_cursor(reader, app, id, input, true).await
+    update_cursor(auth, app, id, input, true).await
 }
 
 async fn set_cursor(
-    reader: Reader,
+    auth: ClientAuth,
     State(app): State<AppState>,
     id: RestPath<String>,
     input: RestJson<CursorUpdate>,
 ) -> Result<Json<ConsumerCursor>> {
-    update_cursor(reader, app, id, input, false).await
+    update_cursor(auth, app, id, input, false).await
 }
 
 async fn update_cursor(
-    reader: Reader,
+    auth: ClientAuth,
     app: AppState,
     id: RestPath<String>,
     input: RestJson<CursorUpdate>,
     is_ack: bool,
 ) -> Result<Json<ConsumerCursor>> {
-    if !reader.local && !app.allow_tcp_cursor_writes {
-        return Err(Error::forbidden());
-    }
+    auth.require_cursors_write()?;
     Ok(Json(
         app.db
             .update_cursor(path(id)?, json_body(input)?, is_ack)

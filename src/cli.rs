@@ -1,12 +1,13 @@
 use std::{
     error::Error,
     io::{self, Write},
+    net::SocketAddr,
     path::PathBuf,
     time::Duration,
 };
 
 use aumn_hub::{
-    config::{DEFAULT_CONFIG, DEFAULT_LISTEN, DEFAULT_SOCKET},
+    config::{self, Config},
     types::{ContextQuery, CursorUpdate, InboxQuery},
 };
 use clap::{Args, Parser, Subcommand};
@@ -16,9 +17,30 @@ use serde_json::Value;
 #[derive(Parser)]
 #[command(version, about = "Inbox gateway and local client")]
 pub struct Cli {
-    #[arg(long, env = "AUMN_HUB_SOCKET", global = true, conflicts_with = "url")]
+    /// Named self-contained profile under <profiles-dir>/<profile>/
+    #[arg(
+        long,
+        global = true,
+        env = "AUMN_HUB_PROFILE",
+        conflicts_with = "config"
+    )]
+    profile: Option<String>,
+    /// Root directory containing self-contained profile directories (default: ~/.aumn/hub/profiles)
+    #[arg(long, global = true, env = "AUMN_HUB_PROFILES_DIR")]
+    profiles_dir: Option<PathBuf>,
+    /// Explicit path to hub.toml
+    #[arg(
+        long,
+        global = true,
+        env = "AUMN_HUB_CONFIG",
+        conflicts_with = "profile"
+    )]
+    config: Option<PathBuf>,
+    /// Explicit Unix domain socket path
+    #[arg(long, global = true, env = "AUMN_HUB_SOCKET", conflicts_with = "url")]
     socket: Option<PathBuf>,
-    #[arg(long, env = "AUMN_HUB_URL", global = true)]
+    /// Explicit HTTPS or loopback HTTP origin
+    #[arg(long, global = true, env = "AUMN_HUB_URL", conflicts_with = "socket")]
     url: Option<Url>,
     #[command(subcommand)]
     pub command: Command,
@@ -26,10 +48,20 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Initialize a self-contained profile directory (hub.toml and secrets.env).
+    Init {
+        /// Loopback HTTP listen address for this profile (e.g. 127.0.0.1:18080).
+        #[arg(long)]
+        listen: SocketAddr,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the TCP and Unix socket listeners.
-    Serve {
-        #[arg(long, env = "AUMN_HUB_CONFIG", default_value = DEFAULT_CONFIG)]
-        config: PathBuf,
+    Serve,
+    /// Create a verified online SQLite snapshot of the profile database.
+    Backup {
+        /// Path of a new SQLite snapshot file.
+        destination: PathBuf,
     },
     /// List the newest messages in descending ID order.
     List {
@@ -138,10 +170,53 @@ impl From<Filters> for InboxQuery {
 }
 
 impl Cli {
+    pub fn resolve_config_path(&self) -> Result<Option<PathBuf>, Box<dyn Error>> {
+        if let Some(path) = &self.config {
+            if path.as_os_str().is_empty() {
+                return Err("--config path cannot be empty".into());
+            }
+            return Ok(Some(path.clone()));
+        }
+        if let Some(profile) = &self.profile {
+            return Ok(Some(config::profile_config_path(
+                self.profiles_dir.as_deref(),
+                profile,
+            )?));
+        }
+        Ok(None)
+    }
+
+    pub fn require_config_path(&self, command: &str) -> Result<PathBuf, Box<dyn Error>> {
+        self.resolve_config_path()?.ok_or_else(|| {
+            format!(
+                "explicit target required for `{command}`: pass --profile <NAME> (AUMN_HUB_PROFILE) or --config <PATH> (AUMN_HUB_CONFIG)"
+            )
+            .into()
+        })
+    }
+
     pub async fn run(self) -> Result<(), Box<dyn Error>> {
-        let client = LocalClient::new(self.socket, self.url)?;
+        let maybe_config = self
+            .resolve_config_path()?
+            .map(|path| Config::load(&path))
+            .transpose()?;
+        if maybe_config.is_none() && self.socket.is_none() && self.url.is_none() {
+            return Err(
+                "explicit target required: pass --profile <NAME> (AUMN_HUB_PROFILE), --config <PATH> (AUMN_HUB_CONFIG), --socket <PATH> (AUMN_HUB_SOCKET), or --url <URL> (AUMN_HUB_URL)"
+                    .into(),
+            );
+        }
+        let needs_cursor_write = matches!(self.command, Command::Ack { .. });
+        let client = LocalClient::new(
+            maybe_config.as_ref(),
+            self.socket,
+            self.url,
+            needs_cursor_write,
+        )?;
         let (request, json) = match self.command {
-            Command::Serve { .. } => unreachable!("serve uses the server runtime"),
+            Command::Init { .. } | Command::Serve | Command::Backup { .. } => {
+                unreachable!("init/serve/backup are handled before the client runtime")
+            }
             Command::List {
                 selection,
                 before_id,
@@ -274,17 +349,21 @@ fn safe_text(value: &Value) -> String {
 struct LocalClient {
     client: Client,
     base: Url,
-    token: Option<String>,
+    token: String,
     socket: Option<PathBuf>,
 }
 
 impl LocalClient {
-    fn new(socket: Option<PathBuf>, url: Option<Url>) -> Result<Self, Box<dyn Error>> {
+    fn new(
+        config: Option<&Config>,
+        socket: Option<PathBuf>,
+        url: Option<Url>,
+        needs_cursor_write: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let builder = Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5));
-        if let Some(base) = url {
+            .redirect(reqwest::redirect::Policy::none());
+        let (client, base, resolved_socket) = if let Some(base) = url {
             let loopback = base.host_str().is_some_and(|host| {
                 host == "localhost"
                     || host
@@ -292,34 +371,50 @@ impl LocalClient {
                         .parse::<std::net::IpAddr>()
                         .is_ok_and(|ip| ip.is_loopback())
             });
-            if !loopback
-                || base.scheme() != "http"
+            let allowed_scheme = base.scheme() == "https" || (base.scheme() == "http" && loopback);
+            if !allowed_scheme
                 || base.path() != "/"
                 || base.query().is_some()
                 || base.fragment().is_some()
                 || !base.username().is_empty()
                 || base.password().is_some()
             {
-                return Err("--url must be a loopback HTTP origin".into());
+                return Err("--url must be an HTTPS or loopback HTTP origin".into());
             }
-            let token = std::env::var("AUMN_HUB_TOKEN")
+            let client = builder.timeout(Duration::from_secs(15)).build()?;
+            (client, base, None)
+        } else {
+            let sock = match socket {
+                Some(path) => path,
+                None => config
+                    .ok_or("socket or profile config required")?
+                    .uds_path
+                    .clone(),
+            };
+            let client = builder
+                .timeout(Duration::from_secs(5))
+                .tls_built_in_root_certs(false)
+                .unix_socket(sock.clone())
+                .build()?;
+            (client, Url::parse("http://localhost")?, Some(sock))
+        };
+
+        let for_uds = resolved_socket.is_some();
+        let token = match config {
+            Some(cfg) => cfg.resolve_cli_token(for_uds, needs_cursor_write),
+            None => std::env::var("AUMN_HUB_TOKEN")
                 .ok()
-                .filter(|token| !token.trim().is_empty())
-                .ok_or("AUMN_HUB_TOKEN is required with --url")?;
-            return Ok(Self {
-                client: builder.build()?,
-                base,
-                token: Some(token),
-                socket: None,
-            });
+                .filter(|token| !token.trim().is_empty()),
         }
-        let socket = socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET));
-        let client = builder.unix_socket(socket.clone()).build()?;
+        .ok_or(
+            "AUMN_HUB_TOKEN is required (or pass --profile / --config with a matching client token in secrets.env)",
+        )?;
+
         Ok(Self {
             client,
-            base: Url::parse(&format!("http://{DEFAULT_LISTEN}"))?,
-            token: None,
-            socket: Some(socket),
+            base,
+            token,
+            socket: resolved_socket,
         })
     }
 
@@ -340,10 +435,6 @@ impl LocalClient {
             .expect("HTTP origin")
             .pop_if_empty()
             .extend(segments.iter().copied());
-        let request = self.client.request(method, url);
-        match &self.token {
-            Some(token) => request.bearer_auth(token),
-            None => request,
-        }
+        self.client.request(method, url).bearer_auth(&self.token)
     }
 }

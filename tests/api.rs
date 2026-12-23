@@ -1,6 +1,6 @@
 use aumn_hub::{
     AppState,
-    auth::{Auth, Scope},
+    auth::{Auth, Permissions, Scope, TokenGrant, Transports},
     db::Db,
     router,
 };
@@ -25,13 +25,13 @@ impl Fixture {
         let app = AppState {
             db: Db::open(&directory.path().join("hub.db")).unwrap(),
             auth: Auth::new([
+                (Scope::ReadWrite, "readwrite-fixture".into()),
                 (Scope::Reader, "reader-fixture".into()),
                 (Scope::Webhook("dingtalk"), "ding-fixture".into()),
                 (Scope::Webhook("custom"), "custom-fixture".into()),
                 (Scope::Webhook("email"), "email-fixture".into()),
             ])
             .unwrap(),
-            allow_tcp_cursor_writes: false,
             mcp_allowed_origins: vec!["https://client.example".into()].into(),
         };
         Self {
@@ -137,6 +137,7 @@ async fn dingtalk_idempotency_search_and_scope_boundaries() {
     assert_eq!(get(&tcp, "/healthz", None).await.1["latest_event_id"], 1);
 
     let reader = Some("reader-fixture");
+    let readwrite = Some("readwrite-fixture");
     for path in [
         "/v1/inbox",
         "/v1/inbox/1?include_raw=1",
@@ -148,17 +149,22 @@ async fn dingtalk_idempotency_search_and_scope_boundaries() {
             get(&tcp, path, Some("ding-fixture")).await.0,
             StatusCode::FORBIDDEN
         );
+        // Both TCP and UDS require Bearer credentials; no unauthenticated local bypass.
+        assert_eq!(get(&tcp, path, None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get(&uds, path, None).await.0, StatusCode::UNAUTHORIZED);
     }
     assert_eq!(
         get(&uds, "/v1/inbox", Some("ding-fixture")).await.0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        get(&tcp, "/v1/inbox", None).await.0,
-        StatusCode::UNAUTHORIZED
+        request(&tcp, "POST", "/webhooks/dingtalk", reader, raw, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
-        request(&tcp, "POST", "/webhooks/dingtalk", reader, raw, &[])
+        request(&tcp, "POST", "/webhooks/dingtalk", readwrite, raw, &[])
             .await
             .0,
         StatusCode::FORBIDDEN
@@ -221,11 +227,27 @@ async fn dingtalk_idempotency_search_and_scope_boundaries() {
         StatusCode::NOT_FOUND
     );
 
+    // Read-only key cannot patch conversations on either TCP or UDS.
+    let conv_path = "/v1/conversations/dingtalk/%E7%BE%A4%3A%24%24special%2F42";
+    assert_eq!(
+        write(&tcp, "PATCH", conv_path, reader, json!({"alias":"x"}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write(&uds, "PATCH", conv_path, reader, json!({"alias":"x"}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Read-write key can patch conversations on TCP and UDS.
     let (status, _) = write(
         &tcp,
         "PATCH",
-        "/v1/conversations/dingtalk/%E7%BE%A4%3A%24%24special%2F42",
-        reader,
+        conv_path,
+        readwrite,
         json!({"alias":"比赛报名入口","policy":"mute"}),
     )
     .await;
@@ -244,14 +266,7 @@ async fn dingtalk_idempotency_search_and_scope_boundaries() {
         get(&tcp, "/v1/conversations?policy=mute", reader).await.1["conversations"][0]["alias"],
         "比赛报名入口"
     );
-    let (status, updated) = write(
-        &tcp,
-        "PATCH",
-        "/v1/conversations/dingtalk/%E7%BE%A4%3A%24%24special%2F42",
-        reader,
-        json!({"alias":null}),
-    )
-    .await;
+    let (status, updated) = write(&uds, "PATCH", conv_path, readwrite, json!({"alias":null})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["alias"], Value::Null);
     assert_eq!(updated["policy"], "mute");
@@ -264,6 +279,8 @@ async fn forward_pagination_context_and_monotonic_independent_cursors() {
         tcp,
         uds,
     } = Fixture::new();
+    let rw = Some("readwrite-fixture");
+    let ro = Some("reader-fixture");
     for n in 1..=9 {
         let cid = if n == 4 { "other" } else { "主群" };
         let (status, receipt) = write(&tcp, "POST", "/webhooks/custom", Some("custom-fixture"), json!({
@@ -276,55 +293,66 @@ async fn forward_pagination_context_and_monotonic_independent_cursors() {
         "/v1/inbox",
         &[("consumer", "hook-a"), ("limit", "3"), ("to_id", "7")],
     );
-    let first = get(&uds, &path, None).await.1;
+    let first = get(&uds, &path, rw).await.1;
     assert_eq!(ids(&first), [1, 2, 3]);
     assert_eq!(first["next_cursor"], 3);
     assert_eq!(first["has_more"], true);
     let cursor = "/v1/consumers/hook-a";
-    assert_eq!(get(&uds, cursor, None).await.1["last_event_id"], 0);
+    assert_eq!(get(&uds, cursor, ro).await.1["last_event_id"], 0);
     let ack = format!("{cursor}/ack");
     let set = format!("{cursor}/cursor");
+
+    // Read-only key cannot write cursors on TCP or UDS; unauthenticated UDS returns 401.
     assert_eq!(
-        write(&tcp, "POST", &ack, Some("reader-fixture"), json!({"id":3}))
-            .await
-            .0,
+        write(&tcp, "POST", &ack, ro, json!({"id":3})).await.0,
         StatusCode::FORBIDDEN
     );
-    let (_, a) = write(
-        &uds,
+    assert_eq!(
+        write(&uds, "POST", &ack, ro, json!({"id":3})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write(&uds, "POST", &ack, None, json!({"id":3})).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Read-write key can write cursors on both TCP and UDS.
+    let (status, a) = write(
+        &tcp,
         "POST",
         &ack,
-        None,
+        rw,
         json!({"id":3,"meta":{"scope":"urgent"}}),
     )
     .await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(a["last_event_id"], 3);
     assert_eq!(a["meta_json"]["scope"], "urgent");
     let (_, b) = write(
         &uds,
         "POST",
         &ack,
-        None,
+        rw,
         json!({"id":2,"meta":{"scope":"stale"}}),
     )
     .await;
     assert_eq!(a, b);
     assert_eq!(
-        get(&uds, "/v1/consumers/hook-b", None).await.1["last_event_id"],
+        get(&uds, "/v1/consumers/hook-b", rw).await.1["last_event_id"],
         0
     );
-    assert_eq!(ids(&get(&uds, &path, None).await.1), [4, 5, 6]);
-    let c = get(&uds, "/v1/inbox?consumer=hook-a&after_id=6&to_id=7", None)
+    assert_eq!(ids(&get(&uds, &path, rw).await.1), [4, 5, 6]);
+    let c = get(&uds, "/v1/inbox?consumer=hook-a&after_id=6&to_id=7", rw)
         .await
         .1;
     assert_eq!(ids(&c), [7]);
     assert_eq!(c["has_more"], false);
     assert_eq!(
-        write(&uds, "PUT", &set, None, json!({"id":1})).await.1["error"]["code"],
+        write(&uds, "PUT", &set, rw, json!({"id":1})).await.1["error"]["code"],
         "rewind_required"
     );
     assert_eq!(
-        write(&uds, "POST", &ack, None, json!({"id":99})).await.1["error"]["code"],
+        write(&uds, "POST", &ack, rw, json!({"id":99})).await.1["error"]["code"],
         "cursor_ahead"
     );
     assert_eq!(
@@ -332,7 +360,7 @@ async fn forward_pagination_context_and_monotonic_independent_cursors() {
             &uds,
             "PUT",
             &set,
-            None,
+            rw,
             json!({"last_event_id":1,"rewind":true})
         )
         .await
@@ -340,11 +368,11 @@ async fn forward_pagination_context_and_monotonic_independent_cursors() {
         1
     );
     let (left, right) = tokio::join!(
-        write(&uds, "POST", &ack, None, json!({"id":5})),
-        write(&uds, "POST", &ack, None, json!({"id":7})),
+        write(&uds, "POST", &ack, rw, json!({"id":5})),
+        write(&tcp, "POST", &ack, rw, json!({"id":7})),
     );
     assert_eq!((left.0, right.0), (StatusCode::OK, StatusCode::OK));
-    assert_eq!(get(&uds, cursor, None).await.1["last_event_id"], 7);
+    assert_eq!(get(&uds, cursor, rw).await.1["last_event_id"], 7);
 
     let context = |anchor| {
         url(
@@ -357,18 +385,9 @@ async fn forward_pagination_context_and_monotonic_independent_cursors() {
             ],
         )
     };
-    assert_eq!(
-        ids(&get(&uds, &context("5"), None).await.1),
-        [2, 3, 5, 6, 7]
-    );
-    assert_eq!(
-        ids(&get(&uds, &context("9"), None).await.1),
-        [5, 6, 7, 8, 9]
-    );
-    assert_eq!(
-        get(&uds, &context("4"), None).await.0,
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(ids(&get(&uds, &context("5"), rw).await.1), [2, 3, 5, 6, 7]);
+    assert_eq!(ids(&get(&uds, &context("9"), rw).await.1), [5, 6, 7, 8, 9]);
+    assert_eq!(get(&uds, &context("4"), rw).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -379,6 +398,7 @@ async fn dingtalk_fallback_and_email_relay_preserve_identity() {
         uds,
     } = Fixture::new();
     let ding = Some("ding-fixture");
+    let ro = Some("reader-fixture");
     let raw = json!({"app":"dingtalk", "title":"成员", "content":"你好", "actions": [],
         "cid":"u1:u2", "timestamp_ms":1796000000001_i64, "delivery_id":"07b28ef4-d019-4459-9f75-c76610056fd7"});
     let (_, receipt) = write(&tcp, "POST", "/webhooks/dingtalk", ding, raw.clone()).await;
@@ -387,7 +407,7 @@ async fn dingtalk_fallback_and_email_relay_preserve_identity() {
         write(&tcp, "POST", "/webhooks/dingtalk", ding, raw).await.1["duplicate"],
         true
     );
-    let row = get(&uds, "/v1/inbox/1", None).await.1;
+    let row = get(&uds, "/v1/inbox/1", ro).await.1;
     assert_eq!(
         row["external_id"],
         "delivery:07b28ef4-d019-4459-9f75-c76610056fd7"
@@ -423,7 +443,7 @@ async fn dingtalk_fallback_and_email_relay_preserve_identity() {
         write(&tcp, "POST", "/webhooks/email", email, data).await.1["duplicate"],
         true
     );
-    let row = get(&uds, "/v1/inbox/3", None).await.1;
+    let row = get(&uds, "/v1/inbox/3", ro).await.1;
     assert_eq!(row["conversation_id"], "<root@example.test>");
     assert_eq!(row["sender_id"], "staff@example.test");
     assert_eq!(row["sender_name"], "值班员");
@@ -444,7 +464,7 @@ async fn dingtalk_fallback_and_email_relay_preserve_identity() {
 }
 
 #[tokio::test]
-async fn mcp_tools_are_stateless_and_read_only() {
+async fn mcp_tools_are_stateless_and_accept_both_readwrite_and_reader_keys() {
     let Fixture {
         _directory,
         tcp,
@@ -460,10 +480,15 @@ async fn mcp_tools_are_stateless_and_read_only() {
         }),
     )
     .await;
-    let bearer = Some("reader-fixture");
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}});
-    let (_, response) = write(&tcp, "POST", "/mcp", bearer, init.clone()).await;
-    assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
+    // Default readwrite key works for MCP/desktop out of the box, and reader key works too.
+    for bearer in [Some("readwrite-fixture"), Some("reader-fixture")] {
+        let (status, response) = write(&tcp, "POST", "/mcp", bearer, init.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    let bearer = Some("readwrite-fixture");
     let (status, _) = request(
         &tcp,
         "POST",
@@ -559,7 +584,9 @@ async fn mcp_tools_are_stateless_and_read_only() {
         assert_eq!(err["error"]["code"], -32020);
     }
     assert_eq!(
-        get(&uds, "/v1/consumers/hook-mcp", None).await.1["last_event_id"],
+        get(&uds, "/v1/consumers/hook-mcp", Some("reader-fixture"))
+            .await
+            .1["last_event_id"],
         0
     );
     assert_eq!(
@@ -579,6 +606,161 @@ async fn mcp_tools_are_stateless_and_read_only() {
 }
 
 #[tokio::test]
+async fn custom_token_permissions_and_transport_restrictions() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = AppState {
+        db: Db::open(&directory.path().join("hub.db")).unwrap(),
+        auth: Auth::from_grants([
+            (TokenGrant::new(Scope::Webhook("custom")), "wh-token".into()),
+            (
+                TokenGrant::new(Scope::Custom(Permissions {
+                    read: false,
+                    mcp: true,
+                    conversations_write: false,
+                    cursors_write: false,
+                })),
+                "mcp-only".into(),
+            ),
+            (
+                TokenGrant::new(Scope::Custom(Permissions {
+                    read: true,
+                    mcp: false,
+                    conversations_write: true,
+                    cursors_write: false,
+                })),
+                "triage-only".into(),
+            ),
+            (
+                TokenGrant::with_transports(Scope::ReadWrite, Transports::UDS_ONLY),
+                "uds-only-rw".into(),
+            ),
+            (
+                TokenGrant::with_transports(Scope::Reader, Transports::TCP_ONLY),
+                "tcp-only-ro".into(),
+            ),
+        ])
+        .unwrap(),
+        mcp_allowed_origins: vec![].into(),
+    };
+    let tcp = router(app.clone(), false);
+    let uds = router(app, true);
+
+    assert_eq!(
+        write(
+            &tcp,
+            "POST",
+            "/webhooks/custom",
+            Some("wh-token"),
+            json!({"conversation_id":"c1","body":"hello"}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let mcp_req = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    // mcp-only: MCP succeeds, REST read & writes forbidden.
+    assert_eq!(
+        write(&tcp, "POST", "/mcp", Some("mcp-only"), mcp_req.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&tcp, "/v1/inbox", Some("mcp-only")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write(
+            &tcp,
+            "PATCH",
+            "/v1/conversations/custom/c1",
+            Some("mcp-only"),
+            json!({"alias":"x"}),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write(
+            &tcp,
+            "POST",
+            "/v1/consumers/c/ack",
+            Some("mcp-only"),
+            json!({"id":1}),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // triage-only: REST read + conversation patch succeed, MCP & cursor ack forbidden.
+    assert_eq!(
+        get(&tcp, "/v1/inbox", Some("triage-only")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        write(
+            &tcp,
+            "PATCH",
+            "/v1/conversations/custom/c1",
+            Some("triage-only"),
+            json!({"alias":"重要"}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        write(&tcp, "POST", "/mcp", Some("triage-only"), mcp_req.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        write(
+            &tcp,
+            "POST",
+            "/v1/consumers/c/ack",
+            Some("triage-only"),
+            json!({"id":1}),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // uds-only-rw: allowed on UDS, forbidden on TCP.
+    assert_eq!(
+        write(
+            &uds,
+            "POST",
+            "/v1/consumers/c/ack",
+            Some("uds-only-rw"),
+            json!({"id":1}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&tcp, "/v1/inbox", Some("uds-only-rw")).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // tcp-only-ro: allowed on TCP, forbidden on UDS.
+    assert_eq!(
+        get(&tcp, "/v1/inbox", Some("tcp-only-ro")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&uds, "/v1/inbox", Some("tcp-only-ro")).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn consumer_backlog_counts_unread_rows_without_checkpointing() {
     let Fixture {
         _directory: directory,
@@ -586,19 +768,21 @@ async fn consumer_backlog_counts_unread_rows_without_checkpointing() {
         uds,
     } = Fixture::new();
     let reader = Some("reader-fixture");
+    let rw = Some("readwrite-fixture");
     let consumer = "/v1/consumers/hook%2Fdaily";
     let path = format!("{consumer}/backlog");
     assert_eq!(get(&tcp, &path, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&uds, &path, None).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(
         get(&tcp, &path, Some("custom-fixture")).await.0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        get(&uds, "/v1/consumers/%20/backlog", None).await.0,
+        get(&uds, "/v1/consumers/%20/backlog", reader).await.0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        get(&uds, &format!("{path}?source=email"), None).await.0,
+        get(&uds, &format!("{path}?source=email"), reader).await.0,
         StatusCode::BAD_REQUEST
     );
 
@@ -629,7 +813,7 @@ async fn consumer_backlog_counts_unread_rows_without_checkpointing() {
             {"source":"email", "unread_count":2, "oldest_event_id":2, "oldest_received_at_ms":300},
         ],
     });
-    assert_eq!(get(&uds, &path, None).await.1, full);
+    assert_eq!(get(&uds, &path, reader).await.1, full);
     let records: i64 = db
         .query_row("SELECT COUNT(*) FROM consumer_cursors", [], |row| {
             row.get(0)
@@ -642,7 +826,7 @@ async fn consumer_backlog_counts_unread_rows_without_checkpointing() {
         &uds,
         "POST",
         &ack,
-        None,
+        rw,
         json!({"id":5,"meta":{"scope":"daily"}}),
     )
     .await;
@@ -652,20 +836,20 @@ async fn consumer_backlog_counts_unread_rows_without_checkpointing() {
     assert_eq!(pending["oldest_event_id"], 7);
     assert_eq!(pending["by_source"].as_array().unwrap().len(), 1);
     assert!(pending.get("meta_json").is_none());
-    assert_eq!(get(&uds, consumer, None).await.1, saved);
+    assert_eq!(get(&uds, consumer, reader).await.1, saved);
 
-    write(&uds, "POST", &ack, None, json!({"id":7})).await;
+    write(&uds, "POST", &ack, rw, json!({"id":7})).await;
     let mut drained = empty;
     drained["last_event_id"] = json!(7);
     drained["latest_event_id"] = json!(7);
-    assert_eq!(get(&uds, &path, None).await.1, drained);
+    assert_eq!(get(&uds, &path, reader).await.1, drained);
     write(
         &uds,
         "PUT",
         &format!("{consumer}/cursor"),
-        None,
+        rw,
         json!({"id":0,"rewind":true}),
     )
     .await;
-    assert_eq!(get(&uds, &path, None).await.1, full);
+    assert_eq!(get(&uds, &path, reader).await.1, full);
 }

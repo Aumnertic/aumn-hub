@@ -1,6 +1,6 @@
 # 消费者积压概览
 
-`GET /v1/consumers/{id}/backlog` 只读汇总一个消费者尚未确认的消息。可通过本地 Unix socket 或 TCP reader 访问。消费者 ID 应作为单个 URL 路径段编码；例如 `hook/daily` 写作 `hook%2Fdaily`。
+`GET /v1/consumers/{id}/backlog` 只读汇总一个消费者尚未确认的消息。可通过本地 Unix socket 或 TCP 访问，均需携带具备 `read` 权限的 Bearer 凭据（如 `HUB_READWRITE_TOKEN` 或 `HUB_READER_TOKEN`）。消费者 ID 应作为单个 URL 路径段编码；例如 `hook/daily` 写作 `hook%2Fdaily`。
 
 ```http
 GET /v1/consumers/hook%2Fdaily/backlog HTTP/1.1
