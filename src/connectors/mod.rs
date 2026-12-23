@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::{Auth, header},
+    auth::{Auth, LocalSocket, header},
     error::{Error, Result},
     types::{NewEvent, SOURCES},
 };
@@ -41,9 +41,10 @@ pub(crate) async fn webhook(
         return Err(Error::not_found("Unknown webhook source"));
     }
     let (parts, body) = request.into_parts();
+    let local = parts.extensions.get::<LocalSocket>().is_some();
     let native = matches!(source.as_str(), "slack" | "feishu");
     if !native {
-        state.auth.webhook(&source, &parts.headers)?;
+        state.auth.webhook(&source, &parts.headers, local)?;
     }
     let body = crate::read_body(body, MAX_WEBHOOK_BODY).await?;
     let raw =
