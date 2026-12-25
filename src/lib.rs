@@ -7,6 +7,7 @@ pub mod db;
 pub mod error;
 pub mod idempotency;
 pub mod inbox;
+pub mod stream_broker;
 pub mod triage_engine;
 pub mod types;
 pub mod utf8_safe;
@@ -79,6 +80,7 @@ pub fn router(state: AppState, unix_socket: bool) -> Router {
         .route("/mcp", any(mcp::handle))
         .merge(connectors_ext::routes())
         .merge(triage_engine::routes())
+        .merge(stream_broker::routes())
         .method_not_allowed_fallback(|| async {
             Error::new(
                 StatusCode::METHOD_NOT_ALLOWED,
