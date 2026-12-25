@@ -1,32 +1,39 @@
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use jieba_rs::Jieba;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::error::{Error, Result};
+use crate::{
+    connectors_ext::rss_atom::FEED_WATERMARK_SCHEMA_SQL,
+    error::{Error, Result},
+    idempotency::IDEMPOTENCY_SCHEMA_SQL,
+};
+
+/// Number of concurrent read-only WAL connections pooled per `Db` handle so FTS5 queries,
+/// context reads, and backlog checks never stall behind active webhook write transactions.
+const WAL_READER_POOL_SIZE: usize = 4;
 
 #[derive(Clone)]
 pub struct Db {
-    connection: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    readers: Arc<[Mutex<Connection>]>,
+    reader_cursor: Arc<AtomicUsize>,
     pub(crate) jieba: Arc<Jieba>,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        let journal: String =
-            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-        if journal != "wal" {
-            return Err(Error::internal("Hub database requires WAL support"));
-        }
-        connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        let mut writer = Connection::open(path)?;
+        configure_writer_pragmas(&writer)?;
 
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
@@ -41,25 +48,108 @@ impl Db {
                 )));
             }
         }
+        ensure_auxiliary_schemas(&transaction)?;
         transaction.commit()?;
-        connection.set_prepared_statement_cache_capacity(48);
+        writer.set_prepared_statement_cache_capacity(64);
+
+        let is_in_memory = path == Path::new(":memory:") || path.as_os_str().is_empty();
+        let mut readers = Vec::new();
+        if !is_in_memory {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            for _ in 0..WAL_READER_POOL_SIZE {
+                if let Ok(reader) = Connection::open_with_flags(path, flags) {
+                    if configure_reader_pragmas(&reader).is_ok() {
+                        reader.set_prepared_statement_cache_capacity(48);
+                        readers.push(Mutex::new(reader));
+                    }
+                }
+            }
+        }
+
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            writer: Arc::new(Mutex::new(writer)),
+            readers: readers.into(),
+            reader_cursor: Arc::new(AtomicUsize::new(0)),
             jieba: Arc::new(Jieba::new()),
         })
     }
 
-    pub(crate) async fn run<T, F>(&self, operation: F) -> Result<T>
+    /// Pre-computes Jieba Chinese search segmentation outside any SQLite lock or write
+    /// transaction so CPU tokenization never increases WAL write contention.
+    pub fn segment_for_index(&self, text: &str) -> String {
+        self.jieba
+            .cut_for_search(text, true)
+            .into_iter()
+            .map(|token| token.word)
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Executes a read-only database query on the concurrent WAL reader pool (falling back
+    /// transparently to the writer connection for `:memory:` instances).
+    pub(crate) async fn run_read<T, F>(&self, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection, &Jieba) -> Result<T> + Send + 'static,
+    {
+        if self.readers.is_empty() {
+            return self.run_write(operation).await;
+        }
+        let db = self.clone();
+        let slot = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = db.readers[slot].lock().map_err(Error::internal)?;
+            operation(&mut connection, &db.jieba)
+        })
+        .await
+        .map_err(Error::internal)?
+    }
+
+    /// Executes a serialized write transaction on the dedicated WAL writer connection.
+    pub(crate) async fn run_write<T, F>(&self, operation: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection, &Jieba) -> Result<T> + Send + 'static,
     {
         let db = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut connection = db.connection.lock().map_err(Error::internal)?;
+            let mut connection = db.writer.lock().map_err(Error::internal)?;
             operation(&mut connection, &db.jieba)
         })
         .await
         .map_err(Error::internal)?
     }
+}
+
+fn configure_writer_pragmas(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let journal: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if !journal.eq_ignore_ascii_case("wal") && !journal.eq_ignore_ascii_case("memory") {
+        return Err(Error::internal("Hub database requires WAL support"));
+    }
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA journal_size_limit = 67108864;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+fn configure_reader_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;",
+    )
+}
+
+fn ensure_auxiliary_schemas(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(IDEMPOTENCY_SCHEMA_SQL)?;
+    conn.execute_batch(FEED_WATERMARK_SCHEMA_SQL)?;
+    Ok(())
 }

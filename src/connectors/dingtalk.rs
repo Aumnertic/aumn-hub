@@ -1,14 +1,16 @@
+use axum::http::HeaderMap;
 use serde_json::Value;
 
 use crate::{
     auth::hash,
     error::{Error, Result},
+    idempotency::extract_header_delivery_key,
     types::{CHAT_TYPES, NewEvent},
 };
 
 use super::{id, parse_timestamp, string, timestamp};
 
-pub(super) fn normalize(payload: Value, raw: &str) -> Result<NewEvent> {
+pub(super) fn normalize(payload: Value, headers: &HeaderMap, raw: &str) -> Result<NewEvent> {
     let action = payload["actions"].as_array().and_then(|actions| {
         actions
             .iter()
@@ -21,9 +23,15 @@ pub(super) fn normalize(payload: Value, raw: &str) -> Result<NewEvent> {
     let mid = action
         .map(|item| item.1.to_owned())
         .or_else(|| id(&payload["mid"]));
-    let external_id = match (&cid, &mid, id(&payload["delivery_id"])) {
-        (Some(cid), Some(mid), _) => format!("{cid}:{mid}"),
-        (_, _, Some(delivery)) => format!("delivery:{delivery}"),
+    let external_id = match (
+        &cid,
+        &mid,
+        id(&payload["delivery_id"]),
+        extract_header_delivery_key(headers),
+    ) {
+        (Some(cid), Some(mid), _, _) => format!("{cid}:{mid}"),
+        (_, _, Some(delivery), _) => format!("delivery:{delivery}"),
+        (_, _, None, Some(hdr_key)) => hdr_key,
         _ => format!("legacy:{}", hex::encode(hash(raw.as_bytes()))),
     };
     let title = string(&payload["title"]).map(str::to_owned);

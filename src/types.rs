@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const SOURCES: &[&str] = &["dingtalk", "feishu", "slack", "email", "custom"];
+pub const SOURCES: &[&str] = &[
+    "dingtalk", "feishu", "slack", "email", "custom", "github", "linear", "jira", "rss", "imap",
+    "telegram", "matrix",
+];
 pub const CHAT_TYPES: &[&str] = &["single", "group", "channel", "system", "unknown"];
 pub const POLICIES: &[&str] = &["mute", "digest_only", "normal", "priority"];
 pub const MAX_LIMIT: u32 = 200;
@@ -108,7 +111,7 @@ pub struct ConversationsQuery {
     pub offset: Option<u32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
     pub source: String,
     pub conversation_id: String,
@@ -120,7 +123,7 @@ pub struct Conversation {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationPatch {
     #[serde(default, deserialize_with = "deserialize_nullable_patch")]
@@ -135,7 +138,7 @@ where
     Option::<String>::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConsumerCursor {
     pub consumer_id: String,
     pub last_event_id: i64,
@@ -162,7 +165,7 @@ pub struct SourceBacklog {
     pub oldest_received_at_ms: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CursorUpdate {
     #[serde(alias = "last_event_id", alias = "event_id", alias = "to_id")]
@@ -173,7 +176,7 @@ pub struct CursorUpdate {
     pub rewind: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteReceipt {
     pub ok: bool,
     pub id: i64,

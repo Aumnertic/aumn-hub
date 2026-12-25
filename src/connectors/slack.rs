@@ -1,11 +1,11 @@
 use axum::http::HeaderMap;
-use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
-use sha2::Sha256;
 
 use crate::{
-    auth::Auth,
+    auth::{Auth, DEFAULT_WEBHOOK_SKEW_SECS, verify_hmac_sha256_hex, verify_timestamp_window},
+    connectors_ext::slack_events,
     error::{Error, Result},
+    idempotency::extract_header_delivery_key,
     inbox::now_ms,
     types::NewEvent,
 };
@@ -19,7 +19,10 @@ pub(super) fn normalize(auth: &Auth, headers: &HeaderMap, raw: &str) -> Result<I
         Some("url_verification") => string(&data["challenge"])
             .map(|challenge| Inbound::Challenge(challenge.into()))
             .ok_or_else(|| Error::invalid("Missing Slack challenge")),
-        Some("event_callback") => event(&data),
+        Some("event_callback") => event(&data, headers),
+        Some("block_actions" | "shortcut" | "message_action") => {
+            slack_events::normalize_interactive(&data, headers)
+        }
         _ => Ok(Inbound::Ignore),
     }
 }
@@ -27,26 +30,30 @@ pub(super) fn normalize(auth: &Auth, headers: &HeaderMap, raw: &str) -> Result<I
 fn verify(auth: &Auth, headers: &HeaderMap, raw: &str) -> Result<()> {
     let secret = auth.slack_secret.as_ref().ok_or_else(Error::unauthorized)?;
     let timestamp = header(headers, "x-slack-request-timestamp").ok_or_else(Error::unauthorized)?;
-    let time: i64 = timestamp.parse().map_err(|_| Error::unauthorized())?;
-    if time.abs_diff(now_ms() / 1000) > 300 {
+    let signature = header(headers, "x-slack-signature").ok_or_else(Error::unauthorized)?;
+
+    // Evaluate constant-time HMAC-SHA256 before checking timestamp skew so signature length
+    // or prefix mismatches do not short-circuit before MAC computation.
+    let mac_valid = verify_hmac_sha256_hex(
+        secret.as_bytes(),
+        &[b"v0:", timestamp.as_bytes(), b":", raw.as_bytes()],
+        signature,
+        Some("v0="),
+    );
+    let ts_valid = verify_timestamp_window(timestamp, now_ms(), DEFAULT_WEBHOOK_SKEW_SECS);
+    if !(mac_valid && ts_valid) {
         return Err(Error::unauthorized());
     }
-    let signature = header(headers, "x-slack-signature")
-        .and_then(|header| header.strip_prefix("v0="))
-        .ok_or_else(Error::unauthorized)?;
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(signature, &mut bytes).map_err(|_| Error::unauthorized())?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(Error::internal)?;
-    mac.update(b"v0:");
-    mac.update(timestamp.as_bytes());
-    mac.update(b":");
-    mac.update(raw.as_bytes());
-    mac.verify_slice(&bytes).map_err(|_| Error::unauthorized())
+    Ok(())
 }
 
-fn event(data: &Value) -> Result<Inbound> {
+fn event(data: &Value, headers: &HeaderMap) -> Result<Inbound> {
     let outer = &data["event"];
-    if !matches!(outer["type"].as_str(), Some("message" | "app_mention"))
+    let event_kind = outer["type"].as_str().unwrap_or_default();
+    if matches!(event_kind, "reaction_added" | "file_shared") {
+        return slack_events::normalize_auxiliary_event(data, headers);
+    }
+    if !matches!(event_kind, "message" | "app_mention")
         || outer["subtype"].as_str() == Some("message_deleted")
     {
         return Ok(Inbound::Ignore);
@@ -57,7 +64,9 @@ fn event(data: &Value) -> Result<Inbound> {
         outer
     };
     let channel = id(&outer["channel"]).ok_or_else(|| Error::invalid("Missing Slack channel"))?;
-    let event_id = id(&data["event_id"]).ok_or_else(|| Error::invalid("Missing Slack event_id"))?;
+    let event_id = id(&data["event_id"])
+        .or_else(|| extract_header_delivery_key(headers))
+        .ok_or_else(|| Error::invalid("Missing Slack event_id"))?;
     let chat_type = match outer["channel_type"].as_str() {
         Some("im") => "single",
         Some("mpim") => "group",
@@ -79,7 +88,19 @@ fn event(data: &Value) -> Result<Inbound> {
     if let Some(value) = contents.get("thread_ts") {
         meta.insert("thread_ts".into(), value.clone());
     }
-    let body = contents["text"].as_str().unwrap_or_default().to_owned();
+    let raw_text = contents["text"].as_str().unwrap_or_default();
+    let body = if !raw_text.trim().is_empty() {
+        raw_text.to_owned()
+    } else {
+        slack_events::extract_blocks_and_attachments_text(contents)
+    };
+    let mentions = slack_events::extract_slack_mentions(&body);
+    if !mentions.users.is_empty() {
+        meta.insert("mentioned_users".into(), Value::from(mentions.users));
+    }
+    if mentions.broadcast {
+        meta.insert("urgent_broadcast".into(), Value::Bool(true));
+    }
     let occurred_at_ms = string(&outer["event_ts"])
         .or_else(|| string(&contents["ts"]))
         .and_then(slack_time)
@@ -101,7 +122,7 @@ fn event(data: &Value) -> Result<Inbound> {
     .into())
 }
 
-fn slack_time(text: &str) -> Option<i64> {
+pub(crate) fn slack_time(text: &str) -> Option<i64> {
     let (seconds, fraction) = text.split_once('.').unwrap_or((text, ""));
     let seconds = seconds.parse::<i64>().ok()?;
     let mut ms = 0;

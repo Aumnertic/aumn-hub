@@ -8,10 +8,15 @@ use rusqlite::{
 use crate::{
     db::Db,
     error::{Error, Result},
+    idempotency::IdempotencyKey,
     types::{
         CHAT_TYPES, ConsumerBacklog, ConsumerCursor, ContextQuery, Conversation, ConversationPatch,
         ConversationsQuery, CursorUpdate, EventContext, EventPage, InboxEvent, InboxQuery,
         MAX_LIMIT, NewEvent, POLICIES, SOURCES, SourceBacklog, WriteReceipt,
+    },
+    utf8_safe::{
+        MAX_FTS_INDEX_BYTES, MAX_STORAGE_KEY_BYTES, MAX_TITLE_BYTES, normalize_storage_key,
+        sanitize_single_line, truncate_utf8_bytes,
     },
 };
 
@@ -28,9 +33,115 @@ pub(crate) fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+struct PreparedIngest {
+    event: NewEvent,
+    segmented: String,
+    meta_encoded: String,
+    raw_json: String,
+}
+
+fn prepare_ingest_item(db: &Db, mut event: NewEvent, raw_json: String) -> Result<PreparedIngest> {
+    if !CHAT_TYPES.contains(&event.chat_type.as_str()) {
+        return Err(Error::invalid("Unknown chat_type"));
+    }
+    if let Some(raw_ext) = event.external_id.take() {
+        event.external_id = Some(
+            normalize_storage_key(&raw_ext, MAX_STORAGE_KEY_BYTES)
+                .ok_or_else(|| Error::invalid("external_id must be nonempty"))?,
+        );
+    }
+    if let Some(raw_cid) = event.conversation_id.take() {
+        event.conversation_id = Some(
+            normalize_storage_key(&raw_cid, MAX_STORAGE_KEY_BYTES)
+                .ok_or_else(|| Error::invalid("conversation_id must be nonempty"))?,
+        );
+    }
+    if let Some(raw_sid) = event.sender_id.take() {
+        event.sender_id = normalize_storage_key(&raw_sid, MAX_STORAGE_KEY_BYTES);
+    }
+    for slot in [
+        &mut event.sender_name,
+        &mut event.title,
+        &mut event.conversation_title,
+    ] {
+        if let Some(raw_val) = slot.take() {
+            let clean = sanitize_single_line(&raw_val, MAX_TITLE_BYTES);
+            if !clean.is_empty() {
+                *slot = Some(clean);
+            }
+        }
+    }
+    let bounded_body = truncate_utf8_bytes(&event.body, MAX_FTS_INDEX_BYTES);
+    let text = [
+        event.title.as_deref(),
+        Some(bounded_body),
+        event.conversation_title.as_deref(),
+        event.sender_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    let segmented = db.segment_for_index(&text);
+    let meta_encoded = serde_json::to_string(&event.meta).map_err(Error::internal)?;
+    Ok(PreparedIngest {
+        event,
+        segmented,
+        meta_encoded,
+        raw_json,
+    })
+}
+
+fn insert_prepared_in_tx(
+    tx: &Connection,
+    source: &str,
+    item: &PreparedIngest,
+    received_at: i64,
+) -> Result<WriteReceipt> {
+    if let Some(key) = &item.event.external_id {
+        let existing = tx
+            .prepare_cached("SELECT id FROM inbox_events WHERE source = ?1 AND external_id = ?2")?
+            .query_row(params![source, key], |row| row.get(0))
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(WriteReceipt { ok: true, id, duplicate: true });
+        }
+    }
+    tx.prepare_cached(
+        "INSERT INTO inbox_events (
+           source, external_id, conversation_id, chat_type, conversation_title, sender_id,
+           sender_name, title, body, segmented_text, occurred_at_ms, received_at_ms, meta_json, raw_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    )?
+    .execute(params![
+        source, item.event.external_id, item.event.conversation_id, item.event.chat_type,
+        item.event.conversation_title, item.event.sender_id, item.event.sender_name, item.event.title,
+        item.event.body, item.segmented, item.event.occurred_at_ms, received_at,
+        item.meta_encoded, item.raw_json
+    ])?;
+    let id = tx.last_insert_rowid();
+    if let Some(cid) = &item.event.conversation_id {
+        tx.prepare_cached(
+            "INSERT INTO conversations (source, conversation_id, chat_type, title, last_event_id, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source, conversation_id) DO UPDATE SET
+               chat_type = COALESCE(NULLIF(excluded.chat_type, 'unknown'), conversations.chat_type),
+               title = COALESCE(excluded.title, conversations.title),
+               last_event_id = excluded.last_event_id,
+               updated_at_ms = MAX(excluded.updated_at_ms, conversations.updated_at_ms)",
+        )?
+        .execute(params![
+            source, cid, item.event.chat_type,
+            item.event.conversation_title.as_ref().filter(|title| !title.is_empty()),
+            id, received_at
+        ])?;
+    }
+    Ok(WriteReceipt { ok: true, id, duplicate: false })
+}
+
 impl Db {
     pub async fn latest_event_id(&self) -> Result<i64> {
-        self.run(|conn, _| Ok(latest(conn)?)).await
+        self.run_read(|conn, _| Ok(latest(conn)?)).await
     }
 
     pub async fn ingest(
@@ -40,60 +151,38 @@ impl Db {
         raw_json: String,
     ) -> Result<WriteReceipt> {
         check_source(&source)?;
-        if !CHAT_TYPES.contains(&event.chat_type.as_str()) {
-            return Err(Error::invalid("Unknown chat_type"));
+        let prepared = prepare_ingest_item(self, event, raw_json)?;
+        let received_at = now_ms();
+        self.run_write(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let receipt = insert_prepared_in_tx(&tx, &source, &prepared, received_at)?;
+            tx.commit()?;
+            Ok(receipt)
+        }).await
+    }
+
+    pub async fn ingest_batch(
+        &self,
+        source: String,
+        items: Vec<(NewEvent, String)>,
+    ) -> Result<Vec<WriteReceipt>> {
+        check_source(&source)?;
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        for (label, value) in [
-            ("external_id", event.external_id.as_deref()),
-            ("conversation_id", event.conversation_id.as_deref()),
-        ] {
-            if let Some(value) = value {
-                validate_key(label, value).map_err(|error| Error::invalid(error.message))?;
-            }
+        let mut prepared = Vec::with_capacity(items.len());
+        for (ev, raw) in items {
+            prepared.push(prepare_ingest_item(self, ev, raw)?);
         }
         let received_at = now_ms();
-        self.run(move |conn, jieba| {
+        self.run_write(move |conn, _| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(key) = &event.external_id {
-                let existing = tx.query_row(
-                    "SELECT id FROM inbox_events WHERE source = ? AND external_id = ?",
-                    params![source, key], |row| row.get(0),
-                ).optional()?;
-                if let Some(id) = existing {
-                    return Ok(WriteReceipt { ok: true, id, duplicate: true });
-                }
-            }
-
-            let text = [
-                event.title.as_deref(), Some(event.body.as_str()),
-                event.conversation_title.as_deref(), event.sender_name.as_deref(),
-            ].into_iter().flatten().collect::<Vec<_>>().join("\n");
-            let segmented = segment(jieba, &text, true).join(" ");
-            tx.execute(
-                "INSERT INTO inbox_events (
-                   source, external_id, conversation_id, chat_type, conversation_title, sender_id,
-                   sender_name, title, body, segmented_text, occurred_at_ms, received_at_ms, meta_json, raw_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![source, event.external_id, event.conversation_id, event.chat_type,
-                    event.conversation_title, event.sender_id, event.sender_name, event.title,
-                    event.body, segmented, event.occurred_at_ms, received_at,
-                    serde_json::to_string(&event.meta).map_err(Error::internal)?, raw_json],
-            )?;
-            let id = tx.last_insert_rowid();
-            if let Some(cid) = &event.conversation_id {
-                tx.execute(
-                    "INSERT INTO conversations (source, conversation_id, chat_type, title, last_event_id, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(source, conversation_id) DO UPDATE SET
-                       chat_type = COALESCE(NULLIF(excluded.chat_type, 'unknown'), conversations.chat_type),
-                       title = COALESCE(excluded.title, conversations.title),
-                       last_event_id = excluded.last_event_id,
-                       updated_at_ms = MAX(excluded.updated_at_ms, conversations.updated_at_ms)",
-                    params![source, cid, event.chat_type, event.conversation_title.as_ref().filter(|title| !title.is_empty()), id, received_at],
-                )?;
+            let mut receipts = Vec::with_capacity(prepared.len());
+            for item in &prepared {
+                receipts.push(insert_prepared_in_tx(&tx, &source, item, received_at)?);
             }
             tx.commit()?;
-            Ok(WriteReceipt { ok: true, id, duplicate: false })
+            Ok(receipts)
         }).await
     }
 
@@ -101,7 +190,7 @@ impl Db {
         if id <= 0 {
             return Err(Error::bad_request("id must be positive"));
         }
-        self.run(move |conn, _| {
+        self.run_read(move |conn, _| {
             let raw = if include_raw { ", i.raw_json" } else { "" };
             let sql = format!("SELECT {EVENT_COLUMNS}{raw}{EVENT_FROM} WHERE i.id = ?");
             conn.prepare_cached(&sql)?
@@ -135,7 +224,7 @@ impl Db {
             return Err(Error::bad_request("q must be at most 1024 bytes"));
         }
 
-        self.run(move |conn, jieba| {
+        self.run_read(move |conn, jieba| {
             let latest = latest(conn)?;
             let after = match (query.after_id, query.consumer) {
                 (None, Some(consumer)) => Some(cursor(conn, consumer)?.last_event_id),
@@ -180,7 +269,7 @@ impl Db {
         if query.around_id <= 0 {
             return Err(Error::bad_request("around_id must be positive"));
         }
-        self.run(move |conn, _| {
+        self.run_read(move |conn, _| {
             let base = format!(
                 "SELECT {EVENT_COLUMNS}{EVENT_FROM} WHERE i.source = ? AND i.conversation_id = ?"
             );
@@ -231,7 +320,7 @@ impl Db {
         if let Some(policy) = &query.policy {
             check_policy(policy)?;
         }
-        self.run(move |conn, _| {
+        self.run_read(move |conn, _| {
             let mut sql = format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE 1");
             let mut bindings = Vec::new();
             filter(&mut sql, &mut bindings, " AND source = ?", query.source);
@@ -254,6 +343,16 @@ impl Db {
         cid: String,
         patch: ConversationPatch,
     ) -> Result<Conversation> {
+        self.patch_conversation_with_key(source, cid, patch, None).await
+    }
+
+    pub async fn patch_conversation_with_key(
+        &self,
+        source: String,
+        cid: String,
+        patch: ConversationPatch,
+        idem_key: Option<IdempotencyKey>,
+    ) -> Result<Conversation> {
         check_source(&source)?;
         validate_key("conversation_id", &cid)?;
         if let Some(policy) = &patch.policy {
@@ -265,7 +364,9 @@ impl Db {
         if patch.alias.is_none() && patch.policy.is_none() {
             return Err(Error::bad_request("Provide alias or policy"));
         }
-        self.run(move |conn, _| {
+        let scope = format!("patch_conv:{source}:{cid}");
+        let snapshot = patch.clone();
+        self.run_idempotent_mutation(scope, idem_key, &snapshot, move |conn| {
             let sql = format!(
                 "UPDATE conversations SET
                     alias = CASE WHEN ?1 THEN ?2 ELSE alias END,
@@ -292,12 +393,12 @@ impl Db {
 
     pub async fn consumer(&self, consumer: String) -> Result<ConsumerCursor> {
         validate_key("consumer", &consumer)?;
-        self.run(move |conn, _| Ok(cursor(conn, consumer)?)).await
+        self.run_read(move |conn, _| Ok(cursor(conn, consumer)?)).await
     }
 
     pub async fn backlog(&self, consumer_id: String) -> Result<ConsumerBacklog> {
         validate_key("consumer", &consumer_id)?;
-        self.run(move |conn, _| {
+        self.run_read(move |conn, _| {
             // Read the cursor, high-water mark and counts from one WAL snapshot.
             let tx = conn.transaction()?;
             let last_event_id: i64 = tx
@@ -351,16 +452,28 @@ impl Db {
         update: CursorUpdate,
         is_ack: bool,
     ) -> Result<ConsumerCursor> {
+        self.update_cursor_with_key(consumer, update, is_ack, None).await
+    }
+
+    pub async fn update_cursor_with_key(
+        &self,
+        consumer: String,
+        update: CursorUpdate,
+        is_ack: bool,
+        idem_key: Option<IdempotencyKey>,
+    ) -> Result<ConsumerCursor> {
         validate_key("consumer", &consumer)?;
         if update.id < 0 || (is_ack && update.rewind) {
             return Err(Error::bad_request(
                 "ACK requires a nonnegative ID and cannot rewind",
             ));
         }
-        self.run(move |conn, _| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut current = cursor(&tx, consumer)?;
-            if update.id > latest(&tx)? {
+        let op = if is_ack { "ack" } else { "set" };
+        let scope = format!("cursor_{op}:{consumer}");
+        let snapshot = update.clone();
+        self.run_idempotent_mutation(scope, idem_key, &snapshot, move |conn| {
+            let mut current = cursor(conn, consumer)?;
+            if update.id > latest(conn)? {
                 return Err(Error::new(
                     StatusCode::CONFLICT,
                     "cursor_ahead",
@@ -384,7 +497,7 @@ impl Db {
             }
             current.last_event_id = update.id;
             current.updated_at_ms = now_ms().max(current.updated_at_ms);
-            tx.execute(
+            conn.execute(
                 "INSERT INTO consumer_cursors (consumer_id, last_event_id, updated_at_ms, meta_json)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(consumer_id) DO UPDATE SET
                     last_event_id = excluded.last_event_id, updated_at_ms = excluded.updated_at_ms,
@@ -392,7 +505,6 @@ impl Db {
                 params![current.consumer_id, current.last_event_id, current.updated_at_ms,
                     serde_json::to_string(&current.meta_json).map_err(Error::internal)?],
             )?;
-            tx.commit()?;
             Ok(current)
         })
         .await
