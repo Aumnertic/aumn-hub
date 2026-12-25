@@ -3,11 +3,15 @@ use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use axum::http::HeaderMap;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::{
-    auth::{Auth, FeishuAuth, equal, hash},
+    auth::{
+        Auth, DEFAULT_WEBHOOK_SKEW_SECS, FeishuAuth, constant_time_str_eq, hash,
+        verify_sha256_hex, verify_timestamp_window,
+    },
     error::{Error, Result},
+    idempotency::extract_header_delivery_key,
+    inbox::now_ms,
     types::NewEvent,
 };
 
@@ -32,7 +36,7 @@ pub(super) fn normalize(auth: &Auth, headers: &HeaderMap, raw: &str) -> Result<I
     };
     if data["type"].as_str() == Some("url_verification") {
         let token = string(&data["token"]).ok_or_else(Error::unauthorized)?;
-        if !equal(&hash(token.as_bytes()), &hash(auth.token.as_bytes())) {
+        if !constant_time_str_eq(token, &auth.token) {
             return Err(Error::unauthorized());
         }
         return string(&data["challenge"])
@@ -42,24 +46,34 @@ pub(super) fn normalize(auth: &Auth, headers: &HeaderMap, raw: &str) -> Result<I
     if !signed || !has_encryption {
         return Err(Error::unauthorized());
     }
+    if let Some(hdr_token) = string(&data["header"]["token"]) {
+        if !constant_time_str_eq(hdr_token, &auth.token) {
+            return Err(Error::unauthorized());
+        }
+    }
     if data["header"]["event_type"].as_str() != Some("im.message.receive_v1") {
         return Ok(Inbound::Ignore);
     }
-    event(&data)
+    event(&data, headers)
 }
 
 fn verify(auth: &FeishuAuth, headers: &HeaderMap, raw: &str) -> Result<()> {
     let time = header(headers, "x-lark-request-timestamp").ok_or_else(Error::unauthorized)?;
     let nonce = header(headers, "x-lark-request-nonce").ok_or_else(Error::unauthorized)?;
     let signature = header(headers, "x-lark-signature").ok_or_else(Error::unauthorized)?;
-    let mut actual = [0; 32];
-    hex::decode_to_slice(signature, &mut actual).map_err(|_| Error::unauthorized())?;
-    let mut sha = Sha256::new();
-    sha.update(time);
-    sha.update(nonce);
-    sha.update(auth.encrypt_key.as_bytes());
-    sha.update(raw);
-    if !equal(&sha.finalize().into(), &actual) {
+    // Always evaluate both constant-time SHA-256 verification and replay timestamp window
+    // before branching so signature timing cannot leak clock-window vs digest failures.
+    let sig_valid = verify_sha256_hex(
+        &[
+            time.as_bytes(),
+            nonce.as_bytes(),
+            auth.encrypt_key.as_bytes(),
+            raw.as_bytes(),
+        ],
+        signature,
+    );
+    let ts_valid = verify_timestamp_window(time, now_ms(), DEFAULT_WEBHOOK_SKEW_SECS);
+    if !(sig_valid && ts_valid) {
         return Err(Error::unauthorized());
     }
     Ok(())
@@ -69,7 +83,7 @@ fn decrypt(encoded: &str, secret: &str) -> Result<String> {
     let mut bytes = STANDARD
         .decode(encoded)
         .map_err(|_| Error::unauthorized())?;
-    if bytes.len() < 32 {
+    if bytes.len() < 32 || bytes.len() % 16 != 0 {
         return Err(Error::unauthorized());
     }
     let (iv, ciphertext) = bytes.split_at_mut(16);
@@ -80,11 +94,13 @@ fn decrypt(encoded: &str, secret: &str) -> Result<String> {
     String::from_utf8(data.to_vec()).map_err(|_| Error::unauthorized())
 }
 
-fn event(data: &Value) -> Result<Inbound> {
+fn event(data: &Value, headers: &HeaderMap) -> Result<Inbound> {
     let message = &data["event"]["message"];
     let sender = &data["event"]["sender"];
-    let message_id =
-        id(&message["message_id"]).ok_or_else(|| Error::invalid("Missing Feishu message_id"))?;
+    let message_id = id(&message["message_id"])
+        .or_else(|| id(&data["header"]["event_id"]))
+        .or_else(|| extract_header_delivery_key(headers))
+        .ok_or_else(|| Error::invalid("Missing Feishu message_id"))?;
     let conversation =
         id(&message["chat_id"]).ok_or_else(|| Error::invalid("Missing Feishu chat_id"))?;
     let mut meta = Map::new();
