@@ -9,6 +9,7 @@ pub mod idempotency;
 pub mod inbox;
 pub mod stream_broker;
 pub mod triage_engine;
+pub mod trilogy_bridge;
 pub mod types;
 pub mod utf8_safe;
 
@@ -81,6 +82,7 @@ pub fn router(state: AppState, unix_socket: bool) -> Router {
         .merge(connectors_ext::routes())
         .merge(triage_engine::routes())
         .merge(stream_broker::routes())
+        .merge(trilogy_bridge::routes())
         .method_not_allowed_fallback(|| async {
             Error::new(
                 StatusCode::METHOD_NOT_ALLOWED,

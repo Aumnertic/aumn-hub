@@ -176,5 +176,6 @@ fn ensure_auxiliary_schemas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(FEED_WATERMARK_SCHEMA_SQL)?;
     conn.execute_batch(crate::triage_engine::store::TRIAGE_SCHEMA_SQL)?;
     conn.execute_batch(STREAM_BROKER_SCHEMA_SQL)?;
+    conn.execute_batch(crate::trilogy_bridge::cal_outbox_sync::TRILOGY_SCHEMA_SQL)?;
     Ok(())
 }
