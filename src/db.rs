@@ -14,6 +14,11 @@ use crate::{
     connectors_ext::rss_atom::FEED_WATERMARK_SCHEMA_SQL,
     error::{Error, Result},
     idempotency::IDEMPOTENCY_SCHEMA_SQL,
+    stream_broker::{
+        backpressure::BackpressureController,
+        consumer_group::STREAM_BROKER_SCHEMA_SQL,
+        sequence_ring::SequenceRingBroker,
+    },
 };
 
 /// Number of concurrent read-only WAL connections pooled per `Db` handle so FTS5 queries,
@@ -26,6 +31,8 @@ pub struct Db {
     readers: Arc<[Mutex<Connection>]>,
     reader_cursor: Arc<AtomicUsize>,
     pub(crate) jieba: Arc<Jieba>,
+    sequence_broker: Arc<SequenceRingBroker>,
+    backpressure: Arc<BackpressureController>,
 }
 
 impl Db {
@@ -49,6 +56,10 @@ impl Db {
             }
         }
         ensure_auxiliary_schemas(&transaction)?;
+        let initial_hw: i64 =
+            transaction.query_row("SELECT COALESCE(MAX(id), 0) FROM inbox_events", [], |r| {
+                r.get(0)
+            })?;
         transaction.commit()?;
         writer.set_prepared_statement_cache_capacity(64);
 
@@ -71,7 +82,19 @@ impl Db {
             readers: readers.into(),
             reader_cursor: Arc::new(AtomicUsize::new(0)),
             jieba: Arc::new(Jieba::new()),
+            sequence_broker: Arc::new(SequenceRingBroker::new(initial_hw)),
+            backpressure: Arc::new(BackpressureController::default()),
         })
+    }
+
+    #[inline]
+    pub fn sequence_broker(&self) -> &SequenceRingBroker {
+        &self.sequence_broker
+    }
+
+    #[inline]
+    pub fn stream_backpressure(&self) -> &BackpressureController {
+        &self.backpressure
     }
 
     /// Pre-computes Jieba Chinese search segmentation outside any SQLite lock or write
@@ -152,5 +175,6 @@ fn ensure_auxiliary_schemas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(IDEMPOTENCY_SCHEMA_SQL)?;
     conn.execute_batch(FEED_WATERMARK_SCHEMA_SQL)?;
     conn.execute_batch(crate::triage_engine::store::TRIAGE_SCHEMA_SQL)?;
+    conn.execute_batch(STREAM_BROKER_SCHEMA_SQL)?;
     Ok(())
 }

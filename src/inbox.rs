@@ -153,12 +153,24 @@ impl Db {
         check_source(&source)?;
         let prepared = prepare_ingest_item(self, event, raw_json)?;
         let received_at = now_ms();
-        self.run_write(move |conn, _| {
+        let (receipt, maybe_notif) = self.run_write(move |conn, _| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let receipt = insert_prepared_in_tx(&tx, &source, &prepared, received_at)?;
             tx.commit()?;
-            Ok(receipt)
-        }).await
+            let notif = (!receipt.duplicate).then(|| {
+                crate::stream_broker::sequence_ring::StreamNotification::from_ingested(
+                    receipt.id,
+                    &source,
+                    &prepared.event,
+                    received_at,
+                )
+            });
+            Ok((receipt, notif))
+        }).await?;
+        if let Some(notif) = maybe_notif {
+            self.sequence_broker().publish_committed(vec![notif]);
+        }
+        Ok(receipt)
     }
 
     pub async fn ingest_batch(
@@ -175,15 +187,31 @@ impl Db {
             prepared.push(prepare_ingest_item(self, ev, raw)?);
         }
         let received_at = now_ms();
-        self.run_write(move |conn, _| {
+        let (receipts, notifs) = self.run_write(move |conn, _| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut receipts = Vec::with_capacity(prepared.len());
+            let mut notifs = Vec::new();
             for item in &prepared {
-                receipts.push(insert_prepared_in_tx(&tx, &source, item, received_at)?);
+                let r = insert_prepared_in_tx(&tx, &source, item, received_at)?;
+                if !r.duplicate {
+                    notifs.push(
+                        crate::stream_broker::sequence_ring::StreamNotification::from_ingested(
+                            r.id,
+                            &source,
+                            &item.event,
+                            received_at,
+                        ),
+                    );
+                }
+                receipts.push(r);
             }
             tx.commit()?;
-            Ok(receipts)
-        }).await
+            Ok((receipts, notifs))
+        }).await?;
+        if !notifs.is_empty() {
+            self.sequence_broker().publish_committed(notifs);
+        }
+        Ok(receipts)
     }
 
     pub async fn event(&self, id: i64, include_raw: bool) -> Result<InboxEvent> {
@@ -546,7 +574,7 @@ pub(crate) fn check_limit(limit: Option<u32>, default: u32) -> Result<usize> {
     Ok(value as usize)
 }
 
-fn check_source(source: &str) -> Result<()> {
+pub(crate) fn check_source(source: &str) -> Result<()> {
     if SOURCES.contains(&source) {
         Ok(())
     } else {
@@ -554,7 +582,7 @@ fn check_source(source: &str) -> Result<()> {
     }
 }
 
-fn check_policy(policy: &str) -> Result<()> {
+pub(crate) fn check_policy(policy: &str) -> Result<()> {
     if POLICIES.contains(&policy) {
         Ok(())
     } else {
@@ -562,7 +590,7 @@ fn check_policy(policy: &str) -> Result<()> {
     }
 }
 
-fn validate_key(name: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_key(name: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
         return Err(Error::bad_request(format!(
             "{name} must be nonempty, at most 1024 bytes, and contain no control characters"
@@ -571,7 +599,7 @@ fn validate_key(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn latest(conn: &Connection) -> rusqlite::Result<i64> {
+pub(crate) fn latest(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("SELECT COALESCE(MAX(id), 0) FROM inbox_events", [], |row| {
         row.get(0)
     })

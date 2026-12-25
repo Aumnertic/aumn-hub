@@ -15,7 +15,7 @@ pub(crate) fn unknown_chat_type() -> String {
     "unknown".into()
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewEvent {
     pub external_id: Option<String>,
     pub conversation_id: Option<String>,
@@ -48,7 +48,7 @@ impl Default for NewEvent {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InboxEvent {
     pub id: i64,
     pub source: String,
@@ -62,7 +62,7 @@ pub struct InboxEvent {
     pub raw_json: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EventPage {
     pub events: Vec<InboxEvent>,
     pub next_cursor: i64,
