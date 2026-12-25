@@ -536,7 +536,7 @@ fn segment<'a>(jieba: &Jieba, text: &'a str, for_index: bool) -> Vec<&'a str> {
         .collect()
 }
 
-fn check_limit(limit: Option<u32>, default: u32) -> Result<usize> {
+pub(crate) fn check_limit(limit: Option<u32>, default: u32) -> Result<usize> {
     let value = limit.unwrap_or(default);
     if !(1..=MAX_LIMIT).contains(&value) {
         return Err(Error::bad_request(format!(
@@ -603,7 +603,7 @@ fn read_events(
         .collect()
 }
 
-fn event_row(row: &Row<'_>, include_raw: bool) -> rusqlite::Result<InboxEvent> {
+pub(crate) fn event_row(row: &Row<'_>, include_raw: bool) -> rusqlite::Result<InboxEvent> {
     Ok(InboxEvent {
         id: row.get(0)?,
         source: row.get(1)?,

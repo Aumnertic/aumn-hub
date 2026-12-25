@@ -151,5 +151,6 @@ fn configure_reader_pragmas(conn: &Connection) -> rusqlite::Result<()> {
 fn ensure_auxiliary_schemas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(IDEMPOTENCY_SCHEMA_SQL)?;
     conn.execute_batch(FEED_WATERMARK_SCHEMA_SQL)?;
+    conn.execute_batch(crate::triage_engine::store::TRIAGE_SCHEMA_SQL)?;
     Ok(())
 }
