@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod connectors_ext;
 pub mod db;
+pub mod edge_observability;
 pub mod error;
 pub mod idempotency;
 pub mod inbox;
@@ -83,6 +84,7 @@ pub fn router(state: AppState, unix_socket: bool) -> Router {
         .merge(triage_engine::routes())
         .merge(stream_broker::routes())
         .merge(trilogy_bridge::routes())
+        .merge(edge_observability::routes())
         .method_not_allowed_fallback(|| async {
             Error::new(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -94,10 +96,16 @@ pub fn router(state: AppState, unix_socket: bool) -> Router {
     if unix_socket {
         app = app.layer(Extension(LocalSocket));
     }
-    app.layer(map_response(|mut response: Response| async {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    app.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        edge_observability::telemetry_middleware,
+    ))
+    .layer(map_response(|mut response: Response| async {
+        if !response.headers().contains_key(header::CACHE_CONTROL) {
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
         response
     }))
     .with_state(state)

@@ -139,6 +139,10 @@ async fn ingest_endpoint(
 ) -> Result<Json<ExtendedIngestResponse>> {
     let source = path(source)?;
     let (mut parts, body) = request.into_parts();
+    state
+        .db
+        .edge_observability()
+        .check_webhook_rate_limit(&source, &parts.headers)?;
     if !has_native_auth_configured(&source, &state.auth) {
         let local_uds = parts.extensions.get::<LocalSocket>().is_some()
             && !parts.headers.contains_key(http_header::AUTHORIZATION);
@@ -153,7 +157,12 @@ async fn ingest_endpoint(
     let raw = std::str::from_utf8(&body_bytes)
         .map_err(|_| Error::bad_request("Connector payload must be valid UTF-8"))?;
 
-    match normalize_extended(&source, &state.auth, &parts.headers, raw)? {
+    let normalized = normalize_extended(&source, &state.auth, &parts.headers, raw)?;
+    state
+        .db
+        .edge_observability()
+        .verify_authenticated_webhook_nonce(&source, &parts.headers, &body_bytes)?;
+    match normalized {
         ExtendedInbound::Single(ev) => {
             let receipt = state.db.ingest(source.clone(), *ev, raw.to_owned()).await?;
             let dup = usize::from(receipt.duplicate);

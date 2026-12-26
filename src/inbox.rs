@@ -40,10 +40,12 @@ struct PreparedIngest {
     raw_json: String,
 }
 
-fn prepare_ingest_item(db: &Db, mut event: NewEvent, raw_json: String) -> Result<PreparedIngest> {
+fn prepare_ingest_item(db: &Db, mut event: NewEvent, mut raw_json: String) -> Result<PreparedIngest> {
     if !CHAT_TYPES.contains(&event.chat_type.as_str()) {
         return Err(Error::invalid("Unknown chat_type"));
     }
+    db.edge_observability()
+        .sanitize_event_in_place(&mut event, &mut raw_json);
     if let Some(raw_ext) = event.external_id.take() {
         event.external_id = Some(
             normalize_storage_key(&raw_ext, MAX_STORAGE_KEY_BYTES)
@@ -150,9 +152,11 @@ impl Db {
         event: NewEvent,
         raw_json: String,
     ) -> Result<WriteReceipt> {
+        let t0 = std::time::Instant::now();
         check_source(&source)?;
         let prepared = prepare_ingest_item(self, event, raw_json)?;
         let received_at = now_ms();
+        let src_metric = source.clone();
         let (receipt, maybe_notif) = self.run_write(move |conn, _| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let receipt = insert_prepared_in_tx(&tx, &source, &prepared, received_at)?;
@@ -167,6 +171,11 @@ impl Db {
             });
             Ok((receipt, notif))
         }).await?;
+        self.edge_observability().telemetry.record_ingest(
+            &src_metric,
+            receipt.duplicate,
+            t0.elapsed().as_micros() as u64,
+        );
         if let Some(notif) = maybe_notif {
             self.sequence_broker().publish_committed(vec![notif]);
         }
@@ -178,6 +187,7 @@ impl Db {
         source: String,
         items: Vec<(NewEvent, String)>,
     ) -> Result<Vec<WriteReceipt>> {
+        let t0 = std::time::Instant::now();
         check_source(&source)?;
         if items.is_empty() {
             return Ok(Vec::new());
@@ -187,6 +197,7 @@ impl Db {
             prepared.push(prepare_ingest_item(self, ev, raw)?);
         }
         let received_at = now_ms();
+        let src_metric = source.clone();
         let (receipts, notifs) = self.run_write(move |conn, _| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut receipts = Vec::with_capacity(prepared.len());
@@ -208,6 +219,12 @@ impl Db {
             tx.commit()?;
             Ok((receipts, notifs))
         }).await?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        for r in &receipts {
+            self.edge_observability()
+                .telemetry
+                .record_ingest(&src_metric, r.duplicate, elapsed_us);
+        }
         if !notifs.is_empty() {
             self.sequence_broker().publish_committed(notifs);
         }

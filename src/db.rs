@@ -12,6 +12,9 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::{
     connectors_ext::rss_atom::FEED_WATERMARK_SCHEMA_SQL,
+    edge_observability::{
+        EdgeObservabilityRuntime, audit_ledger::EDGE_OBSERVABILITY_SCHEMA_SQL,
+    },
     error::{Error, Result},
     idempotency::IDEMPOTENCY_SCHEMA_SQL,
     stream_broker::{
@@ -33,6 +36,7 @@ pub struct Db {
     pub(crate) jieba: Arc<Jieba>,
     sequence_broker: Arc<SequenceRingBroker>,
     backpressure: Arc<BackpressureController>,
+    edge_obs: Arc<EdgeObservabilityRuntime>,
 }
 
 impl Db {
@@ -84,6 +88,7 @@ impl Db {
             jieba: Arc::new(Jieba::new()),
             sequence_broker: Arc::new(SequenceRingBroker::new(initial_hw)),
             backpressure: Arc::new(BackpressureController::default()),
+            edge_obs: Arc::new(EdgeObservabilityRuntime::new()),
         })
     }
 
@@ -95,6 +100,11 @@ impl Db {
     #[inline]
     pub fn stream_backpressure(&self) -> &BackpressureController {
         &self.backpressure
+    }
+
+    #[inline]
+    pub fn edge_observability(&self) -> &EdgeObservabilityRuntime {
+        &self.edge_obs
     }
 
     /// Pre-computes Jieba Chinese search segmentation outside any SQLite lock or write
@@ -177,5 +187,6 @@ fn ensure_auxiliary_schemas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(crate::triage_engine::store::TRIAGE_SCHEMA_SQL)?;
     conn.execute_batch(STREAM_BROKER_SCHEMA_SQL)?;
     conn.execute_batch(crate::trilogy_bridge::cal_outbox_sync::TRILOGY_SCHEMA_SQL)?;
+    conn.execute_batch(EDGE_OBSERVABILITY_SCHEMA_SQL)?;
     Ok(())
 }
