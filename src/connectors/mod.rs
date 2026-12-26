@@ -43,6 +43,10 @@ pub(crate) async fn webhook(
         return Err(Error::not_found("Unknown webhook source"));
     }
     let (parts, body) = request.into_parts();
+    state
+        .db
+        .edge_observability()
+        .check_webhook_rate_limit(&source, &parts.headers)?;
     let native_only = matches!(source.as_str(), "slack" | "feishu");
     let extended_native = connectors_ext::has_native_auth_configured(&source, &state.auth);
     if !native_only && !extended_native {
@@ -52,6 +56,10 @@ pub(crate) async fn webhook(
     let raw =
         std::str::from_utf8(&body).map_err(|_| Error::bad_request("Body must be UTF-8"))?;
     let inbound = normalize(&source, &state.auth, &parts.headers, raw)?;
+    state
+        .db
+        .edge_observability()
+        .verify_authenticated_webhook_nonce(&source, &parts.headers, &body)?;
     match inbound {
         Inbound::Event(event) => {
             let receipt = state.db.ingest(source, *event, raw.to_owned()).await?;
