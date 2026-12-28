@@ -1,0 +1,25 @@
+[Unit]
+Description=Aumn Hub inbox gateway (%i)
+After=network.target
+ConditionPathExists=/var/lib/aumn-hub/profiles/%i/hub.toml
+
+[Service]
+Type=simple
+User=aumn-hub
+Group=aumn-hub
+Environment=AUMN_HUB_PROFILES_DIR=/var/lib/aumn-hub/profiles
+EnvironmentFile=-/var/lib/aumn-hub/profiles/%i/secrets.env
+WorkingDirectory=/var/lib/aumn-hub/profiles/%i
+ExecStart=/usr/local/bin/aumn-hub --profiles-dir /var/lib/aumn-hub/profiles --profile %i serve
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=20s
+ReadWritePaths=/var/lib/aumn-hub/profiles/%i
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -59,7 +59,11 @@ def replay(file, url, secret, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--url", default="http://127.0.0.1:18080/webhooks/dingtalk")
+    parser.add_argument(
+        "--url",
+        required=True,
+        help="Explicit Hub DingTalk webhook URL (e.g. https://hub.example.com/webhooks/dingtalk or http://127.0.0.1:<port>/webhooks/dingtalk)",
+    )
     parser.add_argument("--after-id", type=int, default=0)
     args = parser.parse_args()
     url = urllib.parse.urlsplit(args.url)

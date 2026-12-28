@@ -1,18 +1,44 @@
+# Each profile runs as its own process and must specify an explicit loopback listen address.
 listen = "127.0.0.1:18080"
-uds_path = "/run/aumn-hub/hubd.sock"
-db_path = "/var/lib/aumn-hub/hub.db"
-
-# Use only on an isolated development listener. Production cursor writes use the UDS.
-allow_tcp_cursor_writes = false
+# Relative paths resolve inside this profile's directory (<profiles_dir>/<profile>/).
+uds_path = "hubd.sock"
+db_path = "hub.db"
 mcp_allowed_origins = []
+
+# Tokens are loaded from process env first, then this profile's secrets.env (mode 0600).
+# Both UDS and TCP require Bearer authentication.
+#
+# Built-in scopes:
+#   - "readwrite": read + mcp + conversations:write + cursors:write (UDS & TCP; default for CLI, desktop & MCP)
+#   - "reader" (alias "readonly"): read + mcp only (strictly read-only, UDS & TCP)
+#   - "webhook:<source>": ingest only for that source (dingtalk, email, custom)
+#
+# You can also define custom keys with explicit `permissions` and/or `transports`:
+#   permissions = ["read", "mcp", "conversations:write", "cursors:write"]
+#   transports = ["uds", "tcp"]
 
 [[tokens]]
 scope = "webhook:dingtalk"
 env = "WEBHOOK_SECRET"
 
 [[tokens]]
+scope = "readwrite"
+env = "HUB_READWRITE_TOKEN"
+
+[[tokens]]
 scope = "reader"
 env = "HUB_READER_TOKEN"
+
+# Example: restrict a read-write key to local UDS only
+# [[tokens]]
+# scope = "readwrite"
+# env = "HUB_LOCAL_AGENT_TOKEN"
+# transports = ["uds"]
+
+# Example: custom desktop triage key (read + MCP + alias/policy, no cursor writes)
+# [[tokens]]
+# env = "HUB_DESKTOP_TRIAGE_TOKEN"
+# permissions = ["read", "mcp", "conversations:write"]
 
 # [[tokens]]
 # scope = "webhook:custom"

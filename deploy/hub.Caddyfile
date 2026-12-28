@@ -1,3 +1,12 @@
+# Bind each profile's webhooks, REST API, and MCP endpoint to its own domain
+# by proxying to that profile's loopback port.
+#
+# Example: profile "personal" (listen = "127.0.0.1:18080") and profile "work" (listen = "127.0.0.1:18081")
+
 hub.aumnertic.top {
 	reverse_proxy 127.0.0.1:18080
 }
+
+# hub-work.aumnertic.top {
+# 	reverse_proxy 127.0.0.1:18081
+# }

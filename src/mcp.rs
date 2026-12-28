@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::{Reader, header as single_header},
+    auth::{ClientAuth, header as single_header},
     db::Db,
     error::{Error, Result},
     read_body,
@@ -33,7 +33,9 @@ pub(crate) async fn handle(State(app): State<AppState>, request: Request) -> Res
             return Err(Error::forbidden());
         }
     }
-    Reader::from_request_parts(&mut parts, &app).await?;
+    ClientAuth::from_request_parts(&mut parts, &app)
+        .await?
+        .require_mcp()?;
     if parts.method != Method::POST {
         return Ok((
             [(header::ALLOW, "POST")],

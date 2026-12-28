@@ -11,8 +11,8 @@
    - **不存日历/Todo**（已独立至 [aumn-cal](../aumn-cal/DESIGN.md)），**不维护向 Agent 推送的 SSE 长连接**（下游 `aumn-agent` 通过轻量 Muse 式 Bash Hook 探针按游标轮询本机接口，`<0.2ms` 零耦合）。
    - 即便 `aumn-agent` 或 `aumn-cal` 停机重构，钉钉与各渠道消息入库依然 100% 独立稳态运行。
 2. **单二进制三形态输出（适配不同调用方）**：
-   - **本机 UDS / HTTP REST**（`/run/aumn-hub/hubd.sock` + `127.0.0.1:18080`）：供 `aumn-agent` 内置极薄原生工具 `inbox` 一步直调（编译期固定 Schema，零 Prefix Cache 抖动）；
-   - **同二进制薄 CLI**（`aumn-hub list / unread / search / context / ack --json`）：内部直调本机 UDS/REST，供 `aumn-agent` 的 Bash Hooks（如 `@我` 破窗探针、群聊攒批巡检探针）与外部 Codex 沙箱直接调用；
+   - **本机 UDS / HTTP REST**（每 Profile 自包含 `<profile_dir>/hubd.sock` + 独立回环端口）：供 `aumn-agent` 内置极薄原生工具 `inbox` 携带 Bearer Token 一步直调（编译期固定 Schema，零 Prefix Cache 抖动）；
+   - **同二进制薄 CLI**（`aumn-hub --profile <name> init/serve/backup/list/unread/search/context/ack --json`）：内部直调本机 UDS/REST，供 `aumn-agent` 的 Bash Hooks（如 `@我` 破窗探针、群聊攒批巡检探针）与外部 Codex 沙箱直接调用；
    - **无状态 Streamable HTTP `/mcp`**：供桌面端 Claude Code / Antigravity 等外部工具按需挂载（`aumn-agent` 自身不挂载该 MCP，以保持主脑工具前缀绝对静止）。
 3. **收拢并替代过渡期 `dingtalk-webhook`**：
    100% 兼容香港 `momora` 钉钉容器转发器的现行 JSON 载荷与 `Bearer <WEBHOOK_SECRET>` 鉴权，配合 `momora` 本地 `spool.db` 缓冲队列，消除此前跨 Cloudflare D1 的双库割裂。
@@ -29,15 +29,15 @@
 ├── DESIGN.md                    # 本设计文档
 ├── PLAN.md                      # 落地执行计划
 ├── config/
-│   └── hub.example.toml         # 监听端口、UDS 路径、Scoped Tokens 配置模板
+│   └── hub.example.toml         # 自包含 Profile 配置模板（监听端口、相对路径、可自定义 Tokens）
 ├── migrations/
 │   └── 0001_init.sql            # hub.db 初始化 Schema（仅收件箱与游标表）
 ├── edge/
 │   └── momora-forwarder/        # momora notify_forwarder.py 升级版（内置 sqlite3 本地重试缓冲）
 └── src/
-    ├── main.rs                  # clap 入口：`aumn-hub serve` 守护进程 + `list/unread/search/context/ack` CLI 子命令
+    ├── main.rs                  # clap 入口：`init/serve/backup` + `list/unread/search/context/ack` CLI 子命令
     ├── lib.rs                   # 供集成测试复用的应用组装入口
-    ├── config.rs                # hub.toml 解析
+    ├── config.rs                # 自包含 Profile、secrets.env 与 hub.toml 解析
     ├── error.rs                 # 统一结构化错误响应（{"error": {"code", "message"}}）
     ├── types.rs                 # Conversation / InboxEvent / ConsumerCursor
     ├── auth.rs                  # 多作用域 Token 常量时间校验（sha2 + subtle）
@@ -133,34 +133,41 @@ CREATE TABLE consumer_cursors (
 
 ## 3. HTTP / UDS / CLI / MCP 契约与权限隔离
 
-### 3.1 作用域权限（Scoped Auth）
+### 3.1 凭据与可自定义作用域（Scoped & Custom Token Auth）
 
-| 作用域 | 监听入口 | 权限边界 |
+无论经由公网 HTTPS（TCP）还是本机 UDS，客户端访问均**强制校验 Bearer Token**，消除无鉴权 UDS 隐式信任，使多 Profile 共机部署时彼此严格隔离。每个 Profile 自动从同目录 `secrets.env`（进程环境变量优先）加载各自的密钥。
+
+| 预设 Scope / 自定义能力 | 默认传输通道 | 权限边界 |
 |---|---|---|
-| `webhook:<source>` | 公网 HTTPS，经 Caddy 转发到 `127.0.0.1:18080` | **仅限 `POST /webhooks/<source>`**（飞书和 Slack 使用各自的原生签名） |
-| `reader` (`human` / `mcp`) | 公网 HTTPS 或本机 UDS | 消息检索、上下文拉取、会话备注/策略更新与 `/mcp` 只读工具调用 |
-| 本机进程（`aumn-agent` / CLI / Hooks） | 本机 UDS `/run/aumn-hub/hubd.sock`（开发期可选 `127.0.0.1:18080` + Token） | 免公网开销直查未读增量、全文检索、拉会话上下文与推进游标 |
+| `webhook:<source>` | TCP / UDS（按需可配 `transports`） | **仅限 `POST /webhooks/<source>`**（飞书和 Slack 使用各自的原生签名） |
+| `readwrite`（读写钥匙） | TCP & UDS | 完整客户端权限：`read`、`mcp`、`conversations:write`、`cursors:write`（**默认 MCP、桌面端、CLI 与 Agent 均可使用**） |
+| `reader` / `readonly`（只读钥匙） | TCP & UDS | 严格只读：`read` + `mcp`，禁止修改会话策略/备注与推进/回拨游标 |
+| 自定义 `permissions` + `transports` | 用户自定（`["uds"]` / `["tcp"]` / 两者） | 自由组合 `read`、`mcp`、`conversations:write`、`cursors:write`，并可限制仅限本机 UDS 或仅限 TCP |
 
 ### 3.2 REST API 清单
 
-- `GET /healthz` — 健康检查（含最新 `latest_event_id` 快照）
+- `GET /healthz` — 健康检查（含当前 Profile 最新 `latest_event_id` 快照）
 - `POST /webhooks/dingtalk`、`POST /webhooks/:source` — 多源消息幂等入库
 - `GET /v1/inbox` — 增量拉取与全文检索（支持 `after_id=`、`to_id=`、`consumer=`、`source=`、`conversation_id=`、`policy!=mute`、`q=` FTS5 搜索、`limit=`）
 - `GET /v1/inbox/:id` — 单条详情（可选 `include_raw=1`）
 - `GET /v1/inbox/context` — 拉取某会话在指定消息 `around_id` 前后的最近 N 条上下文
 - `GET /v1/conversations`、`PATCH /v1/conversations/:source/:cid` — 群列表及 `alias` / `policy` 管理
-- `GET /v1/consumers/:id`、`POST /v1/consumers/:id/ack`、`PUT /v1/consumers/:id/cursor` — 游标查询、单调推进与显式 `rewind`
+- `GET /v1/consumers/:id`、`GET /v1/consumers/:id/backlog`、`POST /v1/consumers/:id/ack`、`PUT /v1/consumers/:id/cursor` — 游标查询、积压汇总、单调推进与显式 `rewind`
 - `POST /mcp` — 无状态 Streamable HTTP MCP（暴露 `inbox_unread`、`inbox_search`、`inbox_context`、`conversations_list` 只读工具，供外部桌面客户端接入）
 
-### 3.3 同二进制 CLI 子命令（供 Bash Hooks 与 Codex Worker 直接调用）
+### 3.3 同二进制 CLI 子命令（强制显式目标，供 Bash Hooks 与 Codex Worker 直接调用）
+
+所有命令必须显式指定 `--profile`（`AUMN_HUB_PROFILE`）或 `--config`（`AUMN_HUB_CONFIG`）；纯查询与 `ack` 命令也可显式指定 `--socket`（`AUMN_HUB_SOCKET`）或 `--url`（`AUMN_HUB_URL`，支持 HTTPS 与回环 HTTP）并携带 `AUMN_HUB_TOKEN`。
 
 ```bash
-aumn-hub serve --config /etc/aumn-hub/hub.toml
-aumn-hub list --limit 20
-aumn-hub unread --consumer hook-urgent --limit 50 --json
-aumn-hub search "报名表" --source dingtalk --limit 20 --json
-aumn-hub context --source dingtalk --cid "<cid>" --around-id 1024 --limit 15 --json
-aumn-hub ack --consumer hook-urgent --id 1040
+aumn-hub --profile personal init --listen 127.0.0.1:18080
+aumn-hub --profile personal serve
+aumn-hub --profile personal list --limit 20
+aumn-hub --profile personal unread --consumer hook-urgent --limit 50 --json
+aumn-hub --profile personal search "报名表" --source dingtalk --limit 20 --json
+aumn-hub --profile personal context --source dingtalk --cid "<cid>" --around-id 1024 --limit 15 --json
+aumn-hub --profile personal ack --consumer hook-urgent --id 1040
+aumn-hub --profile personal backup /tmp/personal.db
 ```
 
 ---
@@ -173,9 +180,9 @@ aumn-hub ack --consumer hook-urgent --id 1040
 
 ---
 
-## 5. 东京 `tokyo` 部署约定
+## 5. 东京 `tokyo` 多 Profile 部署约定
 
-- 配置：`/etc/aumn-hub/{hub.toml, secrets.env}`；数据：`/var/lib/aumn-hub/{hub.db, backups/}`；套接字：`/run/aumn-hub/hubd.sock`（`0660`，属组授权给 `aumn-agent` 读取）；二进制软链至 `/usr/local/bin/aumn-hub`。
-- 服务：`aumn-hub.service`（独立系统用户，全年常驻）。
-- Caddy：`hub.aumnertic.top` 反代 `127.0.0.1:18080`；默认 `:80` 设为 `abort`。
-- 备份：每 6 小时 `VACUUM INTO` + `zstd` 快照，保留本地 14 天并同步至 Google Drive / CF R2。
+- **自包含目录**：线上统一位于 `/var/lib/aumn-hub/profiles/<profile>/`（本机默认 `~/.aumn/hub/profiles/<profile>/`，可由 `--profiles-dir` / `AUMN_HUB_PROFILES_DIR` 指定），目录权限 `0710`（属主 `aumn-hub:aumn-hub`），内含各自的 `hub.toml`（`0600`）、`secrets.env`（`0600`）、`hub.db`（配 `.daemon.lock`）、`hubd.sock`（`0660`）与 `backups/`；无任何隐式全局配置或默认端口回退。
+- **服务模板**：`aumn-hub@<profile>.service` 与 `aumn-hub-backup@<profile>.timer`（`ProtectSystem=strict` + `ReadWritePaths=/var/lib/aumn-hub/profiles/%i` 隔离每个进程的可写边界）；各用户 `aumn-agent` 通过 `aumn-agent-aumn-hub@.conf` 挂载 `SupplementaryGroups=aumn-hub` 并显式配置各自 Profile 的 `hubd.sock` 与 Bearer Token。
+- **多域名绑定**：不同 Profile 监听不同回环端口（如 `127.0.0.1:18080`、`127.0.0.1:18081`），由 Caddy 将各自域名反代到对应端口；默认 `:80` 设为 `abort`。
+- **备份**：每个 Profile 每 6 小时独立执行 `VACUUM INTO` + `zstd` 快照（`hub-<profile>-*.db.zst`），保留本地 14 天并可同步至各自异地子路径。

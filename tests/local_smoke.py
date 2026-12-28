@@ -21,6 +21,7 @@ from spool import Spool
 
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SMOKE_CLIENT_TOKEN = "smoke-readwrite-token"
 
 
 def expect(condition, detail):
@@ -39,7 +40,12 @@ def hub(binary, directory, base, config_file):
     with logs.open("ab") as output:
         process = subprocess.Popen(
             [binary, "serve", "--config", config_file],
-            env={**os.environ, "SMOKE_TOKEN": "test-only", "RUST_LOG": "info"},
+            env={
+                **os.environ,
+                "SMOKE_TOKEN": "test-only",
+                "SMOKE_RW_TOKEN": SMOKE_CLIENT_TOKEN,
+                "RUST_LOG": "info",
+            },
             stdout=output, stderr=output,
         )
         try:
@@ -64,7 +70,12 @@ def hub(binary, directory, base, config_file):
 
 
 def cli(binary, uds, *args):
-    env = {key: value for key, value in os.environ.items() if key not in ("AUMN_HUB_URL", "AUMN_HUB_SOCKET")}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("AUMN_HUB_URL", "AUMN_HUB_SOCKET", "AUMN_HUB_PROFILE", "AUMN_HUB_CONFIG")
+    }
+    env["AUMN_HUB_TOKEN"] = SMOKE_CLIENT_TOKEN
     return json.loads(subprocess.check_output([binary, "--socket", uds, *args, "--json"], env=env))
 
 
@@ -97,14 +108,19 @@ def verify_snapshot(directory, database):
     rclone.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$SMOKE_RCLONE_LOG\"\n", encoding="utf-8")
     rclone.chmod(0o700)
     sync_log = directory / "rclone.log"
-    subprocess.run([sys.executable, ROOT / "deploy/backup.py"], check=True, env={
-        **os.environ,
+    backup_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("AUMN_HUB_PROFILE", "AUMN_HUB_PROFILES_DIR", "AUMN_HUB_CONFIG")
+    }
+    backup_env.update({
         "AUMN_HUB_DB": str(database),
         "AUMN_HUB_BACKUP_DIR": str(backups),
         "AUMN_HUB_BACKUP_REMOTES": "drive:private/aumn-hub r2:private-test",
         "PATH": f"{tools}:{os.environ['PATH']}",
         "SMOKE_RCLONE_LOG": str(sync_log),
     })
+    subprocess.run([sys.executable, ROOT / "deploy/backup.py"], check=True, env=backup_env)
     log = sync_log.read_text(encoding="utf-8").splitlines()
     expect("drive:private/aumn-hub" in log and "r2:private-test" in log, "missing offsite sync invocation")
     expect(log.count("--immutable") == 2, "offsite archives should not be replaced")
@@ -133,7 +149,9 @@ def run(binary, samples):
         base = f"http://{address}"
         config.write_text(
             f'listen = "{address}"\nuds_path = "{uds}"\ndb_path = "{db}"\n'
-            '[[tokens]]\nscope = "webhook:dingtalk"\nenv = "SMOKE_TOKEN"\n', encoding="utf-8",
+            '[[tokens]]\nscope = "webhook:dingtalk"\nenv = "SMOKE_TOKEN"\n'
+            '[[tokens]]\nscope = "readwrite"\nenv = "SMOKE_RW_TOKEN"\n',
+            encoding="utf-8",
         )
         settings = directory / "edge.json"
         settings.write_text(json.dumps({

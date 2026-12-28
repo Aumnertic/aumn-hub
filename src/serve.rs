@@ -14,8 +14,17 @@ use tokio::{
 };
 
 pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let listen = config
+        .listen
+        .ok_or("listen address must be explicitly set in hub.toml for `serve`")?;
+    for path in [&config.db_path, &config.uds_path] {
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let _db_lock = lock_database(&config.db_path)?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let tcp = TcpListener::bind(config.listen).await?;
+    let tcp = TcpListener::bind(listen).await?;
     let (unix, _socket_guard) = bind_socket(&config.uds_path)?;
     let state = AppState::from_config(&config)?;
 
@@ -38,6 +47,20 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
 async fn shutdown(mut stopped: watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stopped| *stopped).await;
+}
+
+fn lock_database(db_path: &Path) -> Result<File, Box<dyn Error>> {
+    let mut lock_path = db_path.as_os_str().to_owned();
+    lock_path.push(".daemon.lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    lock.try_lock()
+        .map_err(|err| format!("another aumn-hub daemon uses this database: {err}"))?;
+    Ok(lock)
 }
 
 struct SocketGuard {
